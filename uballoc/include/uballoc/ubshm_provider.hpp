@@ -210,6 +210,13 @@ struct UBShmProvider {
         return i == s.size();                         // nothing trailing
     }
 
+    // Published registry shm name (AR-20): the shared direct-indexed
+    // published registry lives in a dedicated shm. Naming follows the
+    // <heap>-registry grammar accepted by heap_shm_is_valid_name().
+    static std::string shm_registry_name(const std::string& heap_id) {
+        return "ub-" + heap_id + "-registry";
+    }
+
     static Result<ShmHandle> shm_create(const std::string&name, size_t size) {
         uint8_t usr_info[UBS_MEM_MAX_USR_INFO_LEN] = {0};
 
