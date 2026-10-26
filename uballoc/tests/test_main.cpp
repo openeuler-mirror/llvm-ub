@@ -1079,15 +1079,13 @@ static void test_reservation_concurrent_bump() {
 static void cleanup_distributed_shms() {
     using ShmProvider = uballoc::DistributedShmBackend<>::ShmProvider;
     const char* heap_ids[] = {"heap", "gdiscover", "test_suite", "pubtest", "cpubtest", "dynheap"};
+    ShmProvider::provider_init();
     for (const char* heap_id : heap_ids) {
         ShmProvider::shm_unlink(ShmProvider::bootstrap_shm_name(heap_id));
-        for (int pid = 0; pid < 8; ++pid) {
-            for (int r = 0; r < 4; ++r) {
-                for (int seg = 0; seg < 8; ++seg) {
-                    ShmProvider::shm_unlink(
-                        ShmProvider::shm_name(heap_id, pid, r, seg));
-                }
-            }
+        const auto names =
+            ShmProvider::shm_list_with_prefix(ShmProvider::heap_shm_prefix(heap_id));
+        for (const auto& n : names) {
+            ShmProvider::shm_unlink(n);
         }
     }
 }
