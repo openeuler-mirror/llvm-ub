@@ -74,20 +74,27 @@ inline void ar_pre_case_cleanup(const std::string& heap_id) {
 }
 
 // Parent-side (P0) init: env must already be set.
+// NOTE: no init_thread(0) here — thread ids are GLOBAL per-rank blocks
+// ([rank*num_cores, (rank+1)*num_cores)); pinning id 0 is only valid for
+// rank 0. On a rank>0 process it underflows focus()'s local_idx and
+// corrupts/asserts. Auto-registration (ensure_thread_init) hands out the
+// correct global id for every rank, and for rank 0 it is 0 — identical to
+// the old explicit call.
 inline void ar_parent_init() {
     auto& alloc = ar_alloc();
     alloc.soft_reset();
     alloc.init();
     assert(alloc.is_initialized());
-    alloc.init_thread(0);
 }
 
 // Child-side init after fork. soft_reset() clears inherited fork state.
 // Thread init is handled inside init() (all paths call ensure_thread_init
-// within the library) -- do NOT call ensure_thread_init() here: it is a
-// small inline function whose inlined body references the TLS init wrapper
-// (_ZTH) that libuballoc.so never exports, so a direct call from the binary
-// SIGSEGVs at pc=0x0 under the default extern-template mode.
+// within the library).
+// NOTE: The old warning about ensure_thread_init() causing SIGSEGV via
+// the TLS init wrapper (_ZTH) is no longer relevant — per-test targets
+// now define UBALLOC_NO_EXTERN_TEMPLATE (CMakeLists.txt), so the test
+// binary instantiates its own templates and the TLS init wrapper is
+// available locally.
 inline void ar_child_init() {
     auto& alloc = ar_alloc(); 
     alloc.soft_reset();

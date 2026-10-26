@@ -1970,6 +1970,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && std::string(argv[1]) == "--distributed") {
         run_distributed_tests();
         std::cout << "  distributed tests (fresh process): OK" << std::endl;
+        uballoc::finalize();
         return 0;
     }
 
@@ -2063,5 +2064,6 @@ int main(int argc, char* argv[]) {
 
     std::cout << "\n=== All tests passed! ===" << std::endl;
     cleanup_distributed_shms();
+    uballoc::finalize();
     return 0;
 }

@@ -93,6 +93,17 @@ struct Allocator {
         thread_id = id;
         if (owned_array) {
             size_t local_idx = id.get() - rank * num_cores;
+            // owned_array is sized MAX_NUM_CORES per rank. Check against
+            // MAX_NUM_CORES (not num_cores) — the application may spawn
+            // more threads than online cores, and thread ids within the
+            // rank's MAX_NUM_CORES block are all valid array indices.
+            // Using num_cores (sysconf(_SC_NPROCESSORS_ONLN)) would
+            // falsely abort when thread count > core count. (PR #23 P1)
+            if (local_idx >= MAX_NUM_CORES) {
+                LOG_ERROR("focus: thread id " << id.get()
+                          << " outside rank " << rank << " block — local_idx="
+                          << local_idx << " >= MAX_NUM_CORES=" << MAX_NUM_CORES);
+            }
             owned = &(*owned_array)[ThreadId(local_idx)];
         }
         if (distributed_shared) {
