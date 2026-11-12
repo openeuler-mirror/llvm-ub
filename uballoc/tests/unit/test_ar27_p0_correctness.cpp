@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: Apache-2.0
+ 
+/**
+ * @file test_ar27_p0_correctness.cpp
+ * @brief AR-27 DT: P0 Correctness Sweep
+ *
+ * Regression tests for the P0 correctness bugs from TODO.md §1.
+ * Each DT function covers one item; new items are appended as functions.
+ *
+ * Cases (added as fixes land):
+ *   DT27-1  Item 1.1: memalign — power-of-2 validation, overflow check,
+ *           prefix recovery on free, data integrity, Huge bracket
+ *           (alignment > 2MB slot), mixed malloc/memalign free, C API.
+ *   DT27-2  Item 1.2: fork_child doesn't reset tl_allocator_ptr_ —
+ *           negative test documenting the bug (child reuses parent's
+ *           allocator without re-init after fork).
+ */
+ 
+#include "uballoc.hpp"
+extern "C" {
+#include "uballoc.h"
+}
+#include "test_helpers.hpp"
+ 
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <vector>
+ 
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+ 
+namespace {
+ 
+// -----------------------------------------------------------------------------
+// DT27-1  Item 1.1: memalign correctness
+// -----------------------------------------------------------------------------
+void dt27_1_memalign_correctness(const std::string& heap_id) {
+    std::cout << "[DT27-1] memalign correctness..." << std::endl;
+    ar_set_heap_id(heap_id);
+    ar_parent_init();
+ 
+    // --- (a) basic alignment + data integrity ---
+    // Allocate, write, verify, free — smoke test that memalign works at all.
+    {
+        constexpr size_t kSize = 256;
+        constexpr size_t kAlign = 64;
+        void* p = uballoc::memalign(kSize, kAlign);
+        assert(p && "memalign: basic alloc failed");
+
+        // Verify alignment.
+        uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        assert((addr & (kAlign - 1)) == 0 && "memalign: pointer not aligned");
+        std::cout << "  (a) basic alignment=" << kAlign << ": addr=" << addr
+                  << " aligned OK" << std::endl;
+
+        // Write pattern and verify.
+        std::memset(p, 0xAB, kSize);
+        for (size_t i = 0; i < kSize; ++i) {
+            assert(static_cast<uint8_t*>(p)[i] == 0xAB);
+        }
+        std::cout << "  (a) data integrity after write: OK" << std::endl;
+
+        uballoc::free(p);
+        std::cout << "  (a) free after memalign: OK (no crash)" << std::endl;
+    }
+
+    // --- (b) power-of-2 validation ---
+    // Non-power-of-2 alignment must return nullptr (old code would UB on
+    // ~(alignment-1) mask). Use values >= sizeof(void*) so only the
+    // power-of-2 check rejects them (not the < sizeof(void*) check).
+    {
+        void* p = uballoc::memalign(64, 12);   // 12 >= 8 but not power-of-2
+        assert(p == nullptr && "memalign: non-power-of-2 alignment should fail");
+        void* p2 = uballoc::memalign(64, 24);  // 24 >= 8 but not power-of-2
+        assert(p2 == nullptr && "memalign: non-power-of-2 alignment should fail");
+        void* p3 = uballoc::memalign(64, 48);  // 48 >= 8 but not power-of-2
+        assert(p3 == nullptr && "memalign: non-power-of-2 alignment should fail");
+        std::cout << "  (b) non-power-of-2 alignment rejected: OK" << std::endl;
+    }
+
+    // --- (c) alignment < sizeof(void*) rejected ---
+    {
+        void* p = uballoc::memalign(64, 1);    // too small
+        assert(p == nullptr && "memalign: alignment < sizeof(void*) should fail");
+        void* p2 = uballoc::memalign(64, 2);   // too small on 64-bit
+        assert(p2 == nullptr && "memalign: alignment < sizeof(void*) should fail");
+        std::cout << "  (c) alignment < sizeof(void*) rejected: OK" << std::endl;
+    }
+
+    // --- (d) smoke test: malloc after memalign+free ---
+    // In Small/Large brackets the size-class rounding (block_size >=
+    // aligned_size >= alignment) guarantees `aligned` never crosses a
+    // block boundary, so the old free(aligned) bug cannot corrupt.
+    // This case is a smoke test: memalign+free then malloc — verify
+    // the allocator still returns usable memory.
+    {
+        void* p1 = uballoc::memalign(128, 256);
+        assert(p1 && "memalign: alloc failed");
+        std::memset(p1, 0x11, 128);
+        uballoc::free(p1);
+
+        void* p2 = uballoc::malloc(128);
+        assert(p2 && "malloc after memalign+free failed (allocator corrupted?)");
+        std::memset(p2, 0x22, 128);
+        for (size_t i = 0; i < 128; ++i) {
+            assert(static_cast<uint8_t*>(p2)[i] == 0x22);
+        }
+        uballoc::free(p2);
+        std::cout << "  (d) malloc after memalign+free: OK (smoke test)" << std::endl;
+    }
+
+    // --- (e) Huge bracket: alignment > HugeSize::SLAB_SIZE (2MB) ---
+    // This is the one bracket where 1.1(d) corruption CAN occur: Huge
+    // slots are 2MB-granular, so alignment > 2MB means `aligned` may
+    // cross a slot boundary. The prefix-recovery fix (storing original
+    // ptr at aligned[-1]) ensures free() recovers the correct slot.
+    // Without the fix, free(aligned) would free the wrong slot.
+    {
+        constexpr size_t kHugeAlign = 4 * 1024 * 1024;  // 4MB > 2MB slot
+        constexpr size_t kHugeSize = 3 * 1024 * 1024;   // 3MB
+        void* p = uballoc::memalign(kHugeSize, kHugeAlign);
+        assert(p && "memalign: Huge bracket alloc failed");
+        uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        assert((addr & (kHugeAlign - 1)) == 0 && "memalign: Huge not 4MB-aligned");
+
+        // Write and verify — if the prefix-recovery tag at p[-8] was
+        // overwritten by user data, free would fail to recover.
+        std::memset(p, 0x88, kHugeSize);
+        for (size_t i = 0; i < kHugeSize; ++i)
+            assert(static_cast<uint8_t*>(p)[i] == 0x88);
+
+        // free must recover the original ptr (slot may differ from aligned)
+        // and free the correct slot. If it frees the wrong slot, the next
+        // Huge malloc may return overlapping memory.
+        uballoc::free(p);
+
+        // Verify allocator health: next Huge alloc must be usable.
+        void* p2 = uballoc::malloc(2 * 1024 * 1024);
+        assert(p2 && "malloc after Huge memalign+free failed");
+        std::memset(p2, 0x99, 2 * 1024 * 1024);
+        for (size_t i = 0; i < 2 * 1024 * 1024; ++i)
+            assert(static_cast<uint8_t*>(p2)[i] == 0x99);
+        uballoc::free(p2);
+        std::cout << "  (e) Huge bracket memalign(3MB, 4MB) + free: OK" << std::endl;
+    }
+
+    // --- (f) mixed malloc/memalign free cycle ---
+    // Interleave malloc and memalign allocs/frees to stress the free-list.
+    {
+        std::vector<void*> mallocs;
+        std::vector<void*> memaligns;
+
+        for (int i = 0; i < 20; ++i) {
+            void* p = uballoc::malloc(64);
+            assert(p);
+            std::memset(p, 0x33, 64);
+            mallocs.push_back(p);
+        }
+        for (int i = 0; i < 20; ++i) {
+            void* p = uballoc::memalign(64, 64);
+            assert(p);
+            assert((reinterpret_cast<uintptr_t>(p) & 63) == 0);
+            std::memset(p, 0x44, 64);
+            memaligns.push_back(p);
+        }
+
+        // Free in interleaved order.
+        for (int i = 0; i < 20; ++i) {
+            uballoc::free(mallocs[i]);
+            uballoc::free(memaligns[i]);
+        }
+
+        // Verify allocator still works.
+        void* check = uballoc::malloc(64);
+        assert(check);
+        std::memset(check, 0x55, 64);
+        for (size_t i = 0; i < 64; ++i)
+            assert(static_cast<uint8_t*>(check)[i] == 0x55);
+        uballoc::free(check);
+        std::cout << "  (f) mixed malloc/memalign free cycle: OK" << std::endl;
+    }
+
+    // --- (g) various alignments ---
+    {
+        const size_t aligns[] = {8, 16, 32, 64, 128, 256, 4096};
+        for (size_t align : aligns) {
+            if (align < sizeof(void*)) continue;
+            void* p = uballoc::memalign(100, align);
+            assert(p && "memalign: alloc failed for common alignment");
+            uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+            assert((addr & (align - 1)) == 0 && "memalign: not aligned");
+            std::memset(p, 0x66, 100);
+            for (size_t i = 0; i < 100; ++i)
+                assert(static_cast<uint8_t*>(p)[i] == 0x66);
+            uballoc::free(p);
+        }
+        std::cout << "  (g) various alignments (8..4096): all OK" << std::endl;
+    }
+
+    // --- (h) overflow check ---
+    // size + alignment - 1 + sizeof(void*) must not wrap around SIZE_MAX.
+    {
+        void* p = uballoc::memalign(SIZE_MAX, 64);
+        assert(p == nullptr && "memalign: overflow should return nullptr");
+        void* p2 = uballoc::memalign(SIZE_MAX - 10, 64);
+        assert(p2 == nullptr && "memalign: near-overflow should return nullptr");
+        std::cout << "  (h) overflow check: OK" << std::endl;
+    }
+
+    // --- (i) C API path ---
+    {
+        void* p = uballoc_memalign(200, 128);
+        assert(p && "uballoc_memalign (C API) failed");
+        assert((reinterpret_cast<uintptr_t>(p) & 127) == 0);
+        std::memset(p, 0x77, 200);
+        uballoc_free(p);  // C API free must also recover the original ptr
+        std::cout << "  (i) C API memalign+free: OK" << std::endl;
+    }
+ 
+    uballoc::reset();
+    std::cout << "  OK: memalign correctness verified" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+// DT27-2  Item 1.2: fork_child must not reuse parent's allocator
+//
+// After fork, the child inherits the parent's TLS via COW. If the child
+// calls malloc WITHOUT first calling soft_reset()/init(), and
+// tl_allocator_ptr_ is not reset, the child will reuse the parent's
+// Allocator object — which references the parent's rank, shm handles,
+// and owned arrays. Since the underlying shm is process-shared (not
+// COW), writes through the stale allocator corrupt the parent's owned
+// state.
+//
+// This test forks a child that does NOT call soft_reset/init and then
+// calls malloc. The child must NOT reuse the parent's allocator —
+// either malloc triggers a fresh init (giving the child its own rank),
+// or the child detects the stale state and refuses. If the child's
+// rank stays the same as the parent's after malloc, the bug is present
+// and the test fails.
+// -----------------------------------------------------------------------------
+void dt27_2_fork_child_tls_stale(const std::string& heap_id) {
+    std::cout << "[DT27-2] fork_child must not reuse parent's allocator..."
+              << std::endl;
+    ar_set_heap_id(heap_id);
+    ar_parent_init();
+
+    int parent_rank = uballoc::rank();
+    std::cout << "  parent rank=" << parent_rank << std::endl;
+
+    void* parent_ptr = uballoc::malloc(64);
+    assert(parent_ptr);
+    std::memset(parent_ptr, 0xAA, 64);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        // Child does NOT call soft_reset/init — directly malloc.
+        // If tl_allocator_ptr_ is stale (COW from parent), current_allocator()
+        // reuses the parent's Allocator without re-init/claim_rank.
+        // The child's rank would then equal the parent's rank.
+        int child_rank_before = uballoc::rank();
+        void* child_ptr = uballoc::malloc(64);
+        int child_rank_after = uballoc::rank();
+
+        if (child_ptr) uballoc::free(child_ptr);
+
+        // The child must NOT have the same rank as the parent after malloc.
+        // Same rank means no re-init happened → stale allocator → bug.
+        if (child_rank_before == parent_rank &&
+            child_rank_after == parent_rank) {
+            std::cerr << "  FAIL: child reused parent's allocator"
+                         " (rank=" << child_rank_after
+                      << " == parent rank=" << parent_rank
+                      << ", no re-init after fork)" << std::endl;
+            _exit(1);  // fail
+        }
+        _exit(0);  // pass
+    }
+
+    int status;
+    waitpid(pid, &status, 0);
+    assert(WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 0 &&
+           "child reused parent's allocator after fork (tl_allocator_ptr_ not reset)");
+
+    uballoc::free(parent_ptr);
+    uballoc::reset();
+    std::cout << "  OK: child did not reuse parent's allocator" << std::endl;
+}
+
+}  // namespace
+
+int main() {
+    std::string id = ar_heap_id("ar27dt");
+    cleanup_all_distributed_shms(8, id);
+
+    ar_pre_case_cleanup(id);
+    dt27_1_memalign_correctness(id);
+
+    ar_pre_case_cleanup(id);
+    dt27_2_fork_child_tls_stale(id);
+
+    cleanup_all_distributed_shms(8, id);
+    std::cout << "\n=== AR-27 DT passed ===" << std::endl;
+    return 0;
+}

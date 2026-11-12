@@ -57,6 +57,7 @@ private:
 
     std::mutex init_mutex_;
     bool initialized_;
+    pid_t init_pid_ = 0;  // PID at init() time; fork-child detection
 
     Slab<Small> small_slab_;
     Data<Small> small_data_;
@@ -488,6 +489,7 @@ public:
         }
 
         initialized_ = true;
+        init_pid_ = ::getpid();
         ensure_thread_init();
 
         ReclaimMode mode = parse_reclaim_mode_from_env();
@@ -1591,6 +1593,16 @@ public:
     }
 
     Allocator<void, void>& current_allocator() {
+        // Fork-child detection: if getpid() != init_pid_, we inherited
+        // the parent's GlobalAllocator via COW. The TLS (tl_allocator_ptr_)
+        // is also COW'd and points to the parent's Allocator — using it
+        // would corrupt the parent's owned state (shm is MAP_SHARED).
+        // Call soft_reset() to clear inherited state, then init() will
+        // re-run (claim_rank gives the child its own rank).
+        // (TODO §1.2)
+        if (initialized_ && init_pid_ != 0 && ::getpid() != init_pid_) {
+            soft_reset();
+        }
         init();
         ensure_thread_init();
         if (!tl_allocator_ptr_) {
@@ -1684,7 +1696,24 @@ public:
     }
 
     void* memalign(size_t size, size_t alignment) {
+        // Validate alignment: must be power-of-2 and >= sizeof(void*).
+        // Non-power-of-2 makes the ~(alignment-1) mask meaningless (UB);
+        // < sizeof(void*) is not a meaningful alignment for void*.
+        if (alignment < sizeof(void*) ||
+            (alignment & (alignment - 1)) != 0) {
+            LOG_WARN("memalign: invalid alignment=" << alignment
+                     << " (must be power-of-2 and >= " << sizeof(void*) << ")");
+            return nullptr;
+        }
+
+        // Overflow check: size + alignment - 1 must not wrap.
+        if (size > SIZE_MAX - alignment + 1) {
+            LOG_WARN("memalign: size+alignment overflow, size=" << size
+                     << " alignment=" << alignment);
+            return nullptr;
+        }
         size_t aligned_size = size + alignment - 1;
+
         void* ptr = current_allocator().allocate(aligned_size);
         if (!ptr) return nullptr;
 
