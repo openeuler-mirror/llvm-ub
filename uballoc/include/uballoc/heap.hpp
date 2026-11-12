@@ -591,6 +591,11 @@ struct Heap {
         SlabIndex<B> idx = data->into_index(offset);
 
         int pid = slabs->find_process(idx.get());
+        if (pid < 0) {
+            LOG_WARN("free_offset: slab index " << idx.get()
+                     << " out of range, skipping free");
+            return;
+        }
         size_t local_idx = idx.get() - slabs->cumulative[pid];
         auto [seg, seg_local_unused] = slabs->find_segment(pid, local_idx);
         (void)seg_local_unused;

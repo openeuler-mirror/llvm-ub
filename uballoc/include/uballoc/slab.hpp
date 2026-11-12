@@ -132,7 +132,15 @@ struct Slab {
 
     int find_process(size_t global_idx) const {
         if (slabs_per_process_ > 0) {
-            return static_cast<int>(global_idx / slabs_per_process_);
+            int pid = static_cast<int>(global_idx / slabs_per_process_);
+            if (pid >= total_processes) return -1;
+            return pid;
+        }
+        if (total_processes <= 0) return -1;
+        // Bounds check: global_idx beyond the last process's cumulative range
+        if (cumulative[total_processes] > 0 &&
+            global_idx >= cumulative[total_processes]) {
+            return -1;
         }
         int lo = 0, hi = total_processes - 1;
         while (lo < hi) {

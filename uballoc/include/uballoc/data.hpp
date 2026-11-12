@@ -156,6 +156,12 @@ struct Data {
         uint32_t seg, seg_local;
         if (slabs_) {
             int pid = slabs_->find_process(slab.get());
+            if (pid < 0) {
+                // Out-of-range slab index — return a zero offset so the
+                // caller gets an invalid pointer (nullptr) rather than
+                // accessing out-of-bounds cumulative[].
+                return Offset<B>(0);
+            }
             size_t local_idx = slab.get() - slabs_->cumulative[pid];
             auto loc = slabs_->find_segment(pid, local_idx);
             // per-process seg → global seg (pid * MAX_SEGMENTS + seg_in_pid)

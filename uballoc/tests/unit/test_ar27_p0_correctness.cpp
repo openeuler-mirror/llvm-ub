@@ -17,6 +17,9 @@
  *   DT27-3  Item 1.3: unlink_process leaves dangling slab pointers —
  *           verifies no crash and data integrity after unlink_process
  *           on a dead peer, with continued alloc/free.
+ *   DT27-6  Item 1.6: Slab::find_process has no bounds check — verifies
+ *           that freeing a dead peer's pointer after unlink_process
+ *           does not crash (base_==nullptr guard).
  */
  
 #include "uballoc.hpp"
@@ -396,6 +399,87 @@ void dt27_3_unlink_process_dangling(const std::string& heap_id) {
               << std::endl;
 }
 
+// -----------------------------------------------------------------------------
+// DT27-6  Item 1.6: Slab::find_process has no bounds check
+//
+// find_process(global_idx) does not check if global_idx is within
+// [0, cumulative[total_processes]). An out-of-range global_idx returns
+// total_processes-1 (binary search falls through to last element),
+// then local_slice(pid, seg) accesses wrong slab metadata.
+//
+// In normal operation, global_idx comes from into_index() which only
+// produces valid values. The bug triggers when:
+//   - Memory corruption feeds a bad offset into free_offset()
+//   - A dead process's stale offset is freed after unlink_process
+//
+// This test covers the second scenario: P1 allocates, exits, P0 calls
+// unlink_process(1), then P0 frees P1's pointer. find_process may
+// return pid=1 (dead), and free_offset's base_==nullptr guard must
+// catch it without crash.
+// -----------------------------------------------------------------------------
+void dt27_6_find_process_no_bounds_check(const std::string& heap_id) {
+    std::cout << "[DT27-6] find_process no bounds check (dead peer free)..."
+              << std::endl;
+    ar_set_heap_id(heap_id);
+    ar_parent_init();
+
+    int sync_pipe[2];
+    assert(pipe(sync_pipe) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        // P1: init, alloc, send pointer to P0, exit.
+        close(sync_pipe[0]);
+        auto& alloc = uballoc::get_global_allocator<
+            uballoc::DistributedShmBackend<>>();
+        alloc.soft_reset();
+        alloc.init();
+        if (!alloc.is_initialized()) _exit(1);
+
+        void* p1_ptr = alloc.malloc(256);
+        assert(p1_ptr);
+        std::memset(p1_ptr, 0xB1, 256);
+
+        // Send the pointer value to P0.
+        uintptr_t raw = reinterpret_cast<uintptr_t>(p1_ptr);
+        ar_write_fd(sync_pipe[1], &raw, sizeof(raw));
+        close(sync_pipe[1]);
+
+        // P1 exits without freeing — its shm becomes stale.
+        alloc.reset();
+        _exit(0);
+    }
+
+    // P0: receive P1's pointer.
+    close(sync_pipe[1]);
+    uintptr_t raw = 0;
+    ar_read_fd(sync_pipe[0], &raw, sizeof(raw));
+    close(sync_pipe[0]);
+    void* p1_ptr = reinterpret_cast<void*>(raw);
+
+    // Wait for P1 to exit.
+    int status;
+    waitpid(pid, &status, 0);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // P1 is dead. Call unlink_process(1) to clear its state.
+    auto& alloc = uballoc::get_global_allocator<
+        uballoc::DistributedShmBackend<>>();
+    alloc.unlink_process(1);
+
+    // Now free P1's pointer from P0. This triggers find_process() on
+    // P1's offset, which may return pid=1 (dead). free_offset's
+    // base_==nullptr guard must catch it without crash.
+    // The pointer is in P1's VA range, so checked_pointer_to_offset
+    // returns a valid offset, but the slab slice for pid=1 is cleared.
+    uballoc::free(p1_ptr);
+    std::cout << "  OK: free of dead peer's pointer did not crash"
+              << std::endl;
+
+    uballoc::reset();
+}
+
 }  // namespace
 
 int main() {
@@ -410,6 +494,9 @@ int main() {
 
     ar_pre_case_cleanup(id);
     dt27_3_unlink_process_dangling(id);
+
+    ar_pre_case_cleanup(id);
+    dt27_6_find_process_no_bounds_check(id);
 
     cleanup_all_distributed_shms(8, id);
     std::cout << "\n=== AR-27 DT passed ===" << std::endl;
