@@ -2924,6 +2924,13 @@ public:
         }
 
         is_owner_for_process_[dead_pid] = false;
+
+        // Notify the global layer to clear slab metadata for this dead
+        // process. Without this, find_process() can still return the
+        // dead pid, and freed offsets in that pid's slab range are
+        // silently leaked (TODO §1.3).
+        auto fn = unlink_process_fn().load(std::memory_order_acquire);
+        if (fn) fn(dead_pid);
     }
 
     ~DistributedShmBackend() {

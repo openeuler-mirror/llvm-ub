@@ -14,6 +14,9 @@
  *   DT27-2  Item 1.2: fork_child doesn't reset tl_allocator_ptr_ —
  *           negative test documenting the bug (child reuses parent's
  *           allocator without re-init after fork).
+ *   DT27-3  Item 1.3: unlink_process leaves dangling slab pointers —
+ *           verifies no crash and data integrity after unlink_process
+ *           on a dead peer, with continued alloc/free.
  */
  
 #include "uballoc.hpp"
@@ -291,6 +294,108 @@ void dt27_2_fork_child_tls_stale(const std::string& heap_id) {
     std::cout << "  OK: child did not reuse parent's allocator" << std::endl;
 }
 
+// -----------------------------------------------------------------------------
+// DT27-3  Item 1.3: unlink_process leaves dangling slab pointers
+//
+// unlink_process() clears shared_ptrs_[] and backend shm handles for a
+// dead process, but does NOT update Slab metadata (cumulative[],
+// local_slices[], remote_slices[], total_processes). After unlink,
+// find_process() can still return the dead pid, and subsequent free/
+// alloc paths that touch that pid's slab slice encounter base_==nullptr.
+//
+// The current code has a base_==nullptr guard in free_offset() that
+// prevents SIGSEGV (LOG_WARN + return), but the freed offset is
+// silently leaked. This test verifies:
+//   1. unlink_process() is callable without crash
+//   2. After unlink, P0 can continue alloc/free without crash
+//   3. P0's data integrity is maintained after unlink + continued alloc
+//
+// When the fix lands (update slab metadata in unlink_process), this
+// test should also verify no leak (freed offsets are reclaimable).
+// -----------------------------------------------------------------------------
+void dt27_3_unlink_process_dangling(const std::string& heap_id) {
+    std::cout << "[DT27-3] unlink_process dangling slab pointers..."
+              << std::endl;
+    ar_set_heap_id(heap_id);
+    ar_parent_init();
+
+    int sync_pipe[2];
+    assert(pipe(sync_pipe) == 0);
+
+    // P0 allocates to populate slab metadata.
+    void* p0_ptr = uballoc::malloc(256);
+    assert(p0_ptr);
+    std::memset(p0_ptr, 0xA0, 256);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        // P1: init, alloc, signal P0, exit.
+        close(sync_pipe[0]);
+        auto& alloc = uballoc::get_global_allocator<
+            uballoc::DistributedShmBackend<>>();
+        alloc.soft_reset();
+        alloc.init();
+        if (!alloc.is_initialized()) _exit(1);
+
+        void* p1_ptr = alloc.malloc(256);
+        assert(p1_ptr);
+        std::memset(p1_ptr, 0xB1, 256);
+
+        // Signal P0 that P1 has allocated.
+        ar_write_byte(sync_pipe[1], 'R');
+        close(sync_pipe[1]);
+
+        // P1 exits — its shm becomes stale.
+        alloc.reset();
+        _exit(0);
+    }
+
+    // P0: wait for P1 to allocate.
+    close(sync_pipe[1]);
+    char c = ar_read_byte(sync_pipe[0]);
+    close(sync_pipe[0]);
+    assert(c == 'R');
+
+    // Wait for P1 to exit.
+    int status;
+    waitpid(pid, &status, 0);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // P1 is dead. Call unlink_process(1) to clean up P1's state.
+    // This is the function that TODO §1.3 says leaves dangling slab
+    // pointers — it clears shared_ptrs_ but not slab metadata.
+    auto& alloc = uballoc::get_global_allocator<
+        uballoc::DistributedShmBackend<>>();
+    alloc.unlink_process(1);
+    std::cout << "  unlink_process(1) called (P1 dead)" << std::endl;
+
+    // P0 continues alloc/free — must not crash.
+    // find_process() may still return pid=1 for certain offsets, but
+    // free_offset's base_==nullptr guard prevents SIGSEGV.
+    std::vector<void*> ptrs;
+    for (int i = 0; i < 50; ++i) {
+        void* p = uballoc::malloc(64);
+        assert(p && "malloc failed after unlink_process");
+        std::memset(p, static_cast<int>(i & 0xFF), 64);
+        ptrs.push_back(p);
+    }
+    for (void* p : ptrs) {
+        uballoc::free(p);
+    }
+
+    // Verify P0's original data is intact.
+    for (size_t i = 0; i < 256; ++i) {
+        assert(static_cast<uint8_t*>(p0_ptr)[i] == 0xA0 &&
+               "P0 data corrupted after unlink_process + alloc/free");
+    }
+    uballoc::free(p0_ptr);
+
+    uballoc::reset();
+    std::cout << "  OK: no crash, P0 data intact after unlink_process"
+              << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -302,6 +407,9 @@ int main() {
 
     ar_pre_case_cleanup(id);
     dt27_2_fork_child_tls_stale(id);
+
+    ar_pre_case_cleanup(id);
+    dt27_3_unlink_process_dangling(id);
 
     cleanup_all_distributed_shms(8, id);
     std::cout << "\n=== AR-27 DT passed ===" << std::endl;

@@ -396,6 +396,8 @@ public:
                                  std::memory_order_release);
         reclaim_trigger_fn().store(&GlobalAllocator<BackendT>::reclaim_trigger_static,
                                    std::memory_order_release);
+        unlink_process_fn().store(&GlobalAllocator<BackendT>::unlink_process_static,
+                                  std::memory_order_release);
         backend_.init_reclaim_params();
 
         // Publish an initial heartbeat immediately after init_reclaim_params
@@ -850,6 +852,7 @@ public:
         reclaim_fn_small().store(nullptr, std::memory_order_release);
         reclaim_fn_large().store(nullptr, std::memory_order_release);
         reclaim_trigger_fn().store(nullptr, std::memory_order_release);
+        unlink_process_fn().store(nullptr, std::memory_order_release);
         set_reclaim_mode(ReclaimMode::ASYNC);
         reclaim_lock().store(false, std::memory_order_release);
         reclaim_creator_pid_ = 0;  // clear so init() won't misdetect fork-child
@@ -1213,6 +1216,9 @@ public:
     }
     static bool grow_huge_static() {
         return GlobalAllocator<BackendT>::get().grow_segment(2);
+    }
+    static void unlink_process_static(int dead_pid) {
+        GlobalAllocator<BackendT>::get().unlink_process_slab(dead_pid);
     }
 
     static bool check_remote_segments_static() {
@@ -1881,6 +1887,10 @@ public:
 
     void unlink_process(int dead_pid) {
         backend_.unlink_process_shms(dead_pid);
+        // unlink_process_shms now calls unlink_process_slab() via the
+        // unlink_process_fn callback, so slab metadata is cleared there.
+        // The shared_ptrs_ cleanup below is still needed for the GlobalAllocator's
+        // own bookkeeping (the callback only clears Slab metadata).
         distributed_shared_ptrs_[dead_pid] = nullptr;
         small_shared_ptrs_[dead_pid] = nullptr;
         large_shared_ptrs_[dead_pid] = nullptr;
@@ -1889,6 +1899,33 @@ public:
         help_array_ptrs_[dead_pid] = nullptr;
         help_data_ptrs_[dead_pid] = nullptr;
         published_registry_ptrs_[dead_pid] = nullptr;
+    }
+
+    // Clear slab metadata for a dead process. Called via unlink_process_fn
+    // callback from unlink_process_shms (backend layer). Does NOT touch
+    // cumulative[] — SlabIndex encoding depends on cumulative staying
+    // stable (find_process uses binary search on cumulative). Instead,
+    // local_slices/remote_slices for the dead pid are zeroed so that
+    // free_offset's base_==nullptr guard catches any stale offset and
+    // LOG_WARN-skips it (preventing both SIGSEGV and silent reuse).
+    // segment_counts and seg_slab_counts are zeroed so find_segment
+    // reports 0 segments for the dead pid.
+    void unlink_process_slab(int dead_pid) {
+        // Guard: slab may not be initialized yet (claim_rank runs during
+        // init, before slab metadata is populated).
+        if (!initialized_) return;
+        for (size_t s = 0; s < MAX_SEGMENTS; ++s) {
+            small_slab_.local_slices[dead_pid][s] = {};
+            small_slab_.remote_slices[dead_pid][s] = {};
+            large_slab_.local_slices[dead_pid][s] = {};
+            large_slab_.remote_slices[dead_pid][s] = {};
+        }
+        small_slab_.segment_counts[dead_pid] = 0;
+        large_slab_.segment_counts[dead_pid] = 0;
+        for (size_t s = 0; s < MAX_SEGMENTS; ++s) {
+            small_slab_.seg_slab_counts_[dead_pid][s] = 0;
+            large_slab_.seg_slab_counts_[dead_pid][s] = 0;
+        }
     }
 
     bool is_owner() const { return backend_.is_owner_impl(); }
