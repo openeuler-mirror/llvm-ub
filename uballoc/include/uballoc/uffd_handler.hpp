@@ -220,7 +220,7 @@ inline void uffd_wake(uintptr_t fault_addr, size_t len = 4096) {
 // Helper: poison the faulting thread (SIGBUS).
 // Falls back to UFFDIO_ZEROPAGE if UFFDIO_POISON is not supported.
 //
-// `reason` is logged via LOG_ERROR before poisoning. The uffd handler runs
+// `reason` is logged via LOG_WARN before poisoning. The uffd handler runs
 // in normal thread context (not signal context), so LOG_* is safe.
 // Permanent diagnostic — fires only on uffd handler failure paths.
 // -------------------------------------------------------------------------

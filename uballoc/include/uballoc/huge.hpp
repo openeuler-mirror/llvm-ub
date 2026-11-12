@@ -314,7 +314,7 @@ struct Huge {
             }
         }
 
-        LOG_ERROR("allocate: out of huge slots (local pool exhausted, growth failed)");
+        LOG_WARN("allocate: out of huge slots (local pool exhausted, growth failed)");
         return nullptr;
     }
 

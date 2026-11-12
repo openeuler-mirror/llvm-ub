@@ -1376,9 +1376,10 @@ public:
                         }
                     }
                 } else {
-                    LOG_ERROR("delete_segment: re-mmap anonymous failed, "
+                    LOG_WARN("delete_segment: re-mmap anonymous failed, "
                              << "bracket=" << bracket << " seg=" << seg_idx
-                             << " errno=" << errno);
+                             << " errno=" << errno
+                             << " (detaching without re-mmap; device fd will be closed)");
                 }
 
                 // Close device fd. fh_invalidate_segment closes the fd
