@@ -626,6 +626,21 @@ public:
             ksl.seg_dir_huge_offset = layout->seg_dir_huge_offset;
             ksl.total_size = layout->total_shared_size;
         } else {
+            // Defensive: verify magic before using the metadata region.
+            // k>0 path computes offsets locally (does not read them from
+            // shm), so a wrong magic is not directly harmful today.
+            // However, checking it guards against future changes that
+            // might read shm fields, and catches truncated/corrupted
+            // shm early with a clear diagnostic instead of a cryptic
+            // SIGSEGV deep in the offset arithmetic. (TODO §1.8)
+            auto* layout = reinterpret_cast<SharedLayout*>(metadata_base);
+            if (layout->magic != SharedLayout::MAGIC) {
+                LOG_WARN("wire_up_process: P" << k
+                         << " metadata magic mismatch (stored=0x" << std::hex
+                         << layout->magic << " expected=0x" << SharedLayout::MAGIC
+                         << std::dec << ") — skipping wire_up");
+                return;
+            }
             ksl = compute_distributed_shared_region_layout<typename BackendT::AllocatorShared>(
                 k, static_cast<int>(MAX_PROCESSES),
                 backend_.config_.huge_slots[k],
