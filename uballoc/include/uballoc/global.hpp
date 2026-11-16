@@ -134,6 +134,15 @@ public:
     // allocator call.
     // -----------------------------------------------------------------------
     void init() {
+        // Fork-child detection: if forked after init, clear inherited
+        // state so init() re-runs (claim_rank gives child its own rank).
+        // Placed in init() (not just current_allocator()) so that
+        // publish/lookup/init_thread etc. also benefit.
+        // Gated by tl_allocator_ptr_ (non-null = inherited from parent)
+        // so first-time init never calls getpid(). (PR #25 P2-2)
+        if (initialized_ && tl_allocator_ptr_ && init_pid_ != 0 && ::getpid() != init_pid_) {
+            soft_reset();
+        }
         if (initialized_) {
             ensure_thread_init();
             return;
@@ -1392,11 +1401,12 @@ public:
                         if (block_index >= total_blocks) break;
 
                         SlabIndex<B> slab_idx(slabs.segment_global_start(rank_, seg) + i);
-                        Offset<B> offset = data.from_block(class_, slab_idx,
+                        auto offset_opt = data.from_block(class_, slab_idx,
                             Bit(u6(static_cast<uint8_t>(col)),
                                 u6(static_cast<uint8_t>(row))));
+                        if (!offset_opt) continue;
                         void* ptr = reinterpret_cast<void*>(
-                            reinterpret_cast<char*>(data.base_) + offset.get());
+                            reinterpret_cast<char*>(data.base_) + offset_opt->get());
 
                         hints.push_back({ptr, class_.size(), occupancy});
                         if (hints.size() >= max_hints) return;
@@ -1614,16 +1624,9 @@ public:
     }
 
     Allocator<void, void>& current_allocator() {
-        // Fork-child detection: if getpid() != init_pid_, we inherited
-        // the parent's GlobalAllocator via COW. The TLS (tl_allocator_ptr_)
-        // is also COW'd and points to the parent's Allocator — using it
-        // would corrupt the parent's owned state (shm is MAP_SHARED).
-        // Call soft_reset() to clear inherited state, then init() will
-        // re-run (claim_rank gives the child its own rank).
-        // (TODO §1.2)
-        if (initialized_ && init_pid_ != 0 && ::getpid() != init_pid_) {
-            soft_reset();
-        }
+        // Fork-child detection is in init() (covers all entry points:
+        // malloc/free/publish/lookup/init_thread). No getpid() here
+        // to keep the hot path syscall-free. (PR #25 P2-2/P3)
         init();
         ensure_thread_init();
         if (!tl_allocator_ptr_) {
@@ -1717,13 +1720,17 @@ public:
     }
 
     void* memalign(size_t size, size_t alignment) {
-        // Validate alignment: must be power-of-2 and >= sizeof(void*).
-        // Non-power-of-2 makes the ~(alignment-1) mask meaningless (UB);
-        // < sizeof(void*) is not a meaningful alignment for void*.
-        if (alignment < sizeof(void*) ||
+        // Validate alignment: must be power-of-2 and >= 1.
+        // Non-power-of-2 makes the ~(alignment-1) mask meaningless (UB).
+        // alignment=0 is invalid (division by zero in mask).
+        // Unlike glibc which accepts alignment < sizeof(void*), we allow
+        // any power-of-2 >= 1 (1/2/4/8/...) — the allocator's smallest
+        // block is 8 bytes so sub-pointer alignments are harmless.
+        // (PR #25 P3: removed sizeof(void*) minimum to match glibc behavior)
+        if (alignment == 0 ||
             (alignment & (alignment - 1)) != 0) {
             LOG_WARN("memalign: invalid alignment=" << alignment
-                     << " (must be power-of-2 and >= " << sizeof(void*) << ")");
+                     << " (must be power-of-2 and >= 1)");
             return nullptr;
         }
 
@@ -1929,6 +1936,11 @@ public:
         // Guard: slab may not be initialized yet (claim_rank runs during
         // init, before slab metadata is populated).
         if (!initialized_) return;
+        // Acquire reclaim_lock to synchronize with check_remote_segments
+        // (which writes slab metadata under reclaim_lock). Without this,
+        // concurrent find_process/find_segment/free_offset could read
+        // partially-cleared segment_counts/local_slices. (PR #25 P2-1)
+        acquire_reclaim_lock_blocking();
         for (size_t s = 0; s < MAX_SEGMENTS; ++s) {
             small_slab_.local_slices[dead_pid][s] = {};
             small_slab_.remote_slices[dead_pid][s] = {};
@@ -1941,6 +1953,7 @@ public:
             small_slab_.seg_slab_counts_[dead_pid][s] = 0;
             large_slab_.seg_slab_counts_[dead_pid][s] = 0;
         }
+        release_reclaim_lock();
     }
 
     bool is_owner() const { return backend_.is_owner_impl(); }

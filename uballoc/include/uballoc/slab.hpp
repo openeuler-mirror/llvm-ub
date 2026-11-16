@@ -132,9 +132,9 @@ struct Slab {
 
     int find_process(size_t global_idx) const {
         if (slabs_per_process_ > 0) {
-            int pid = static_cast<int>(global_idx / slabs_per_process_);
-            if (pid >= total_processes) return -1;
-            return pid;
+            size_t pid_raw = global_idx / slabs_per_process_;
+            if (pid_raw >= static_cast<size_t>(total_processes)) return -1;
+            return static_cast<int>(pid_raw);
         }
         if (total_processes <= 0) return -1;
         // Bounds check: global_idx beyond the last process's cumulative range
@@ -198,6 +198,10 @@ struct Slab {
 
     SlabLocal<B>& local(SlabIndex<B> global_idx) {
         int pid = find_process(global_idx.get());
+        if (pid < 0) {
+            static SlabLocal<B> dummy{};
+            return dummy;
+        }
         size_t local_idx = global_idx.get() - cumulative[pid];
         auto [seg, seg_local] = find_segment(pid, local_idx);
         return local_slices[pid][seg][SlabIndex<B>(seg_local)];
@@ -205,6 +209,10 @@ struct Slab {
 
     const SlabLocal<B>& local(SlabIndex<B> global_idx) const {
         int pid = find_process(global_idx.get());
+        if (pid < 0) {
+            static SlabLocal<B> dummy{};
+            return dummy;
+        }
         size_t local_idx = global_idx.get() - cumulative[pid];
         auto [seg, seg_local] = find_segment(pid, local_idx);
         return local_slices[pid][seg][SlabIndex<B>(seg_local)];
@@ -212,6 +220,10 @@ struct Slab {
 
     Detectable<Remote>& remote(SlabIndex<B> global_idx) {
         int pid = find_process(global_idx.get());
+        if (pid < 0) {
+            static Detectable<Remote> dummy{};
+            return dummy;
+        }
         size_t local_idx = global_idx.get() - cumulative[pid];
         auto [seg, seg_local] = find_segment(pid, local_idx);
         return remote_slices[pid][seg][SlabIndex<B>(seg_local)];
@@ -219,6 +231,10 @@ struct Slab {
 
     const Detectable<Remote>& remote(SlabIndex<B> global_idx) const {
         int pid = find_process(global_idx.get());
+        if (pid < 0) {
+            static Detectable<Remote> dummy{};
+            return dummy;
+        }
         size_t local_idx = global_idx.get() - cumulative[pid];
         auto [seg, seg_local] = find_segment(pid, local_idx);
         return remote_slices[pid][seg][SlabIndex<B>(seg_local)];
@@ -453,6 +469,18 @@ struct SlabStackGlobal {
                 // nullopt (which would cause a false malloc failure when
                 // memory is actually available).
                 int pid = slabs.find_process(idx.get());
+                if (pid < 0) {
+                    // Out-of-range slab index — treat as unregistered,
+                    // trigger discovery and retry.
+                    if (unregistered_retries < 3) {
+                        auto check_fn = check_remote_fn().load(std::memory_order_acquire);
+                        if (check_fn) check_fn();
+                        unregistered_retries++;
+                        skip_cas = true;
+                        break;
+                    }
+                    return std::nullopt;
+                }
                 size_t local_idx = idx.get() - slabs.cumulative[pid];
                 auto [seg, seg_local] = slabs.find_segment(pid, local_idx);
                 if (!slabs.local_slices[pid][seg].is_registered()) {

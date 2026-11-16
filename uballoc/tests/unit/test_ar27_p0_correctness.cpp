@@ -9,8 +9,8 @@
  *
  * Cases (added as fixes land):
  *   DT27-1  Item 1.1: memalign — power-of-2 validation, overflow check,
- *           prefix recovery on free, data integrity, Huge bracket
- *           (alignment > 2MB slot), mixed malloc/memalign free, C API.
+ *           data integrity, Huge bracket (alignment > 2MB slot),
+ *           mixed malloc/memalign free, C API.
  *   DT27-2  Item 1.2: fork_child doesn't reset tl_allocator_ptr_ —
  *           negative test documenting the bug (child reuses parent's
  *           allocator without re-init after fork).
@@ -89,13 +89,11 @@ void dt27_1_memalign_correctness(const std::string& heap_id) {
         std::cout << "  (b) non-power-of-2 alignment rejected: OK" << std::endl;
     }
 
-    // --- (c) alignment < sizeof(void*) rejected ---
+    // --- (c) alignment=0 rejected ---
     {
-        void* p = uballoc::memalign(64, 1);    // too small
-        assert(p == nullptr && "memalign: alignment < sizeof(void*) should fail");
-        void* p2 = uballoc::memalign(64, 2);   // too small on 64-bit
-        assert(p2 == nullptr && "memalign: alignment < sizeof(void*) should fail");
-        std::cout << "  (c) alignment < sizeof(void*) rejected: OK" << std::endl;
+        void* p = uballoc::memalign(64, 0);    // zero alignment
+        assert(p == nullptr && "memalign: alignment=0 should fail");
+        std::cout << "  (c) alignment=0 rejected: OK" << std::endl;
     }
 
     // --- (d) smoke test: malloc after memalign+free ---
@@ -123,9 +121,10 @@ void dt27_1_memalign_correctness(const std::string& heap_id) {
     // --- (e) Huge bracket: alignment > HugeSize::SLAB_SIZE (2MB) ---
     // This is the one bracket where 1.1(d) corruption CAN occur: Huge
     // slots are 2MB-granular, so alignment > 2MB means `aligned` may
-    // cross a slot boundary. The prefix-recovery fix (storing original
-    // ptr at aligned[-1]) ensures free() recovers the correct slot.
-    // Without the fix, free(aligned) would free the wrong slot.
+    // cross a slot boundary. Huge's free_offset has backward scan that
+    // recovers the slot start from any slot in the allocation, so no
+    // prefix recovery is needed. This test verifies alloc+free works
+    // correctly in this bracket.
     {
         constexpr size_t kHugeAlign = 4 * 1024 * 1024;  // 4MB > 2MB slot
         constexpr size_t kHugeSize = 3 * 1024 * 1024;   // 3MB
@@ -134,8 +133,7 @@ void dt27_1_memalign_correctness(const std::string& heap_id) {
         uintptr_t addr = reinterpret_cast<uintptr_t>(p);
         assert((addr & (kHugeAlign - 1)) == 0 && "memalign: Huge not 4MB-aligned");
 
-        // Write and verify — if the prefix-recovery tag at p[-8] was
-        // overwritten by user data, free would fail to recover.
+        // Write and verify data integrity.
         std::memset(p, 0x88, kHugeSize);
         for (size_t i = 0; i < kHugeSize; ++i)
             assert(static_cast<uint8_t*>(p)[i] == 0x88);

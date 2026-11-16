@@ -413,8 +413,9 @@ struct Heap {
             detach(id, class_, idx);
         }
 
-        Offset<B> offset = data->from_block(class_, idx, block);
-        return data->template offset_to_pointer<char>(offset);
+        auto offset_opt = data->from_block(class_, idx, block);
+        if (!offset_opt) return nullptr;
+        return data->template offset_to_pointer<char>(*offset_opt);
     }
 
     std::optional<std::pair<SlabIndex<B>, Bit>> peek(ThreadId id, B class_) {
