@@ -361,6 +361,7 @@ int main() {
 #ifdef UBALLOC_USE_UBSE
     const char* role = ::getenv("UBALLOC_ROLE");
     const bool is_p1 = role && std::string(role) == "P1";
+    const bool is_p0 = role && std::string(role) == "P0";
     if (is_p1) {
         ubse_p1_worker();
         std::cout << "\n=== malloc_on UBSE P1 passed ===" << std::endl;
@@ -395,7 +396,17 @@ int main() {
         cleanup_all_distributed_shms(2, id + "_" + std::to_string(i));
 
 #ifdef UBALLOC_USE_UBSE
-    ubse_p0_remote_growth();
+    // Only enter the two-node UBSE recipe when UBALLOC_ROLE=P0 is explicitly
+    // set. Without it (single-node ctest, default invocation), MON-1..8 is
+    // the complete test — entering the recipe would block 120s polling for
+    // a node-1 peer that does not exist, then assert-fail. P1 does not reach
+    // here (handled above).
+    if (is_p0) {
+        ubse_p0_remote_growth();
+    } else {
+        std::cout << "\n[skip] UBSE two-node recipe "
+                     "(set UBALLOC_ROLE=P0 to enable)" << std::endl;
+    }
 #endif
 
     cleanup_all_distributed_shms(2, id);
