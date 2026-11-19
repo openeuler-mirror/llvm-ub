@@ -26,13 +26,13 @@ using ArBackend = uballoc::DistributedShmBackend<>;
 // exactly those. The previous blind grid (max_procs x 4 classes x 8 slabs)
 // issued hundreds of daemon RPCs per heap for names that never existed —
 // thousands per suite run — could not reach slabs beyond s7, and missed
-// heap-level shms. max_procs is kept for signature compatibility only.
-//
-// The prefix listing is bare strncmp, so a heap whose id is a strict prefix
-// of another (e.g. "foo" vs "foo-bar") would have its shms joined by the
-// other heap's shms in the listing. heap_shm_is_valid_name() filters those
-// out by the full shm_name()/bootstrap_shm_name() grammar before unlink. An
-// empty heap_id is rejected (empty prefix would match every shm — destructive).
+// heap-level shms (bootstrap, registry). max_procs is kept for signature
+// compatibility only. The prefix listing is bare strncmp, so a heap whose id
+// is a strict prefix of another (e.g. "foo" vs "foo-bar") would have its
+// shms joined by the other heap's shms in the listing.
+// heap_shm_is_valid_name() filters those out by the full
+// shm_name()/bootstrap_shm_name() grammar before unlink. An empty heap_id
+// is rejected (empty prefix would match every shm — destructive).
 static void cleanup_all_distributed_shms(int max_procs, const std::string& heap_id = "heap") {
     using ShmProvider = uballoc::DistributedShmBackend<>::ShmProvider;
     (void)max_procs;
@@ -45,6 +45,7 @@ static void cleanup_all_distributed_shms(int max_procs, const std::string& heap_
     // verbose UBSE runtime logs during cleanup.
     ShmProvider::provider_init();
     ShmProvider::shm_unlink(ShmProvider::bootstrap_shm_name(heap_id));
+    ShmProvider::shm_unlink(ShmProvider::shm_registry_name(heap_id));
     const auto names =
         ShmProvider::shm_list_with_prefix(ShmProvider::heap_shm_prefix(heap_id));
     for (const auto& n : names) {

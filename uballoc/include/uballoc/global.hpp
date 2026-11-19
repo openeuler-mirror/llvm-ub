@@ -859,6 +859,23 @@ public:
         // the thread and returns early. If the parent did NOT call
         // soft_reset() (unexpected), join() throws (thread doesn't
         // exist in child) and the catch-clause falls back to detach().
+        //
+        // On UBSE, the constructor(102)'s bootstrap mmap (g_uffd_ctor_bs_mmap)
+        // lands at the SAME address as backend_.bootstrap_ptr_ (device-backed
+        // mmap returns a fixed address for the same shm). uffd_uninstall()
+        // munmaps g_uffd_ctor_bs_mmap — if that runs BEFORE
+        // cleanup_bootstrap_mapping() (which reads bootstrap_block_), the
+        // read-after-munmap SIGSEGV's (0xffffXXXX0178 race seen in test_growth
+        // fork children: child inherits ctor_bs==bootstrap_ptr_, uffd_uninstall
+        // munmaps it, cleanup_bootstrap_mapping then dereferences the freed
+        // bootstrap_block_). Null g_uffd_ctor_bs_mmap HERE so uffd_uninstall
+        // skips its munmap; cleanup_bootstrap_mapping() below owns the single
+        // munmap via unmap_bootstrap_mapping(). uffd_uninstall still joins the
+        // handler thread + closes the uffd fd (the parts that matter here).
+        {
+            void* prev = g_uffd_ctor_bs_mmap.exchange(nullptr, std::memory_order_acq_rel);
+            (void)prev;
+        }
         uffd_uninstall(/*is_fork_child=*/false);
         fh_uninstall();
 
@@ -886,6 +903,53 @@ public:
 
         backend_.rank_ = -1;
         backend_.total_processes_ = 0;
+        // munmap + (UBSE) shm_detach_by_name the bootstrap shm. soft_reset
+        // previously only nulled the pointers WITHOUT munmap, leaving an
+        // active mmap on the bootstrap shm. On re-init, bootstrap_join's
+        // shm_try_create then hit the still-live shm (UBSE daemon returns
+        // EXISTED), causing this process to attach the STALE bootstrap as
+        // rank>0 instead of creating a fresh one as P0. Combined with
+        // cleanup_published_registry() below (which munmaps the registry),
+        // the registry shm was gone but bootstrap still carried
+        // registry_ready=1 → "rank 1 attach chunk 0 failed".
+        //
+        // cleanup_bootstrap_mapping wraps release_bootstrap_borrow +
+        // unmap_bootstrap_mapping: it decrements bootstrap_refcount and
+        // only calls shm_detach_by_name when this is the last process on
+        // the node (bs_prev==1), so other live processes on the same
+        // node are unaffected. MUST run before heap_id_.clear() (the
+        // detach_name is derived from heap_id_).
+        //
+        // FORK CHILD: skip cleanup_bootstrap_mapping. A fork child
+        // inherits the parent's bootstrap mmap pointer, but UBSE
+        // device-backed mmap is NOT accessible in the child (the device
+        // fd is not inherited; accessing the inherited mapping faults
+        // → 0xffffXXXX0178 SIGSEGV in release_bootstrap_borrow's
+        // bootstrap_refcount fetch_sub). The child's soft_reset() +
+        // init() creates a FRESH bootstrap as P0, so it does not need to
+        // detach the parent's bootstrap. init_pid_ distinguishes the
+        // original init process (needs detach) from a fork child (skip).
+        //
+        // NOTE: we do NOT call clear_bootstrap_slot() here. That clears
+        // our PID from the slot table, signaling "this rank is dead" to
+        // peers — appropriate for reset()/finalize() but NOT for the
+        // soft_reset() re-init path, where the process will re-claim the
+        // same slot. ar_pre_case_cleanup's shm_unlink already marks the
+        // bootstrap for deletion; if no other process holds it, the
+        // daemon frees it after our detach, and the next init() creates
+        // a fresh one as P0.
+        bool is_fork_child = (init_pid_ != 0 && ::getpid() != init_pid_);
+        if (!is_fork_child) {
+            backend_.cleanup_bootstrap_mapping();
+        } else {
+            // Fork child: the inherited bootstrap mmap is inaccessible
+            // (UBSE device fd not inherited). Just null the pointers so
+            // init() creates a fresh bootstrap without dereferencing the
+            // stale one.
+            backend_.bootstrap_ptr_ = nullptr;
+            backend_.bootstrap_block_ = nullptr;
+            backend_.bootstrap_handle_ = BackendT::INVALID_HANDLE;
+        }
         backend_.heap_id_.clear();
         backend_.va_base_ = 0;
         backend_.va_reserved_ = false;
