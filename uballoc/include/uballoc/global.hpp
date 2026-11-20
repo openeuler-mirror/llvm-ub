@@ -2233,7 +2233,18 @@ public:
 
         uint64_t m = registry_entries_[type_id].meta.load(
             std::memory_order_acquire);
-        if (!(m & PUBLISHED_ACTIVE_BIT)) return result;
+        if (!(m & PUBLISHED_ACTIVE_BIT)) {
+            // Inactive type: still call check_remote_segments() so that a
+            // process blocked in lookup_by_type_blocking() periodically
+            // releases imports on lender segments the lender has already
+            // detached (ready=0 in the segment directory). Without this,
+            // the lender's shm_delete returns 1024 (ATTACH_USING) because
+            // this node's import_desc_cnt stays > 0, deadlocking the
+            // lender's reclaim/purge loop. AR-19 called check_remote_segments()
+            // on the UNOWNED path; the V2 registry rewrite dropped it.
+            check_remote_segments();
+            return result;
+        }
 
         int owner = static_cast<int>(
             (m & PUBLISHED_OWNER_MASK) >> PUBLISHED_OWNER_SHIFT);
