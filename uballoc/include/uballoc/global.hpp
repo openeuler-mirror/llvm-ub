@@ -57,6 +57,7 @@ private:
 
     std::mutex init_mutex_;
     bool initialized_;
+    pid_t init_pid_ = 0;  // PID at init() time; fork-child detection
 
     Slab<Small> small_slab_;
     Data<Small> small_data_;
@@ -133,6 +134,15 @@ public:
     // allocator call.
     // -----------------------------------------------------------------------
     void init() {
+        // Fork-child detection: if forked after init, clear inherited
+        // state so init() re-runs (claim_rank gives child its own rank).
+        // Placed in init() (not just current_allocator()) so that
+        // publish/lookup/init_thread etc. also benefit.
+        // Gated by tl_allocator_ptr_ (non-null = inherited from parent)
+        // so first-time init never calls getpid(). (PR #25 P2-2)
+        if (initialized_ && tl_allocator_ptr_ && init_pid_ != 0 && ::getpid() != init_pid_) {
+            soft_reset();
+        }
         if (initialized_) {
             ensure_thread_init();
             return;
@@ -395,6 +405,8 @@ public:
                                  std::memory_order_release);
         reclaim_trigger_fn().store(&GlobalAllocator<BackendT>::reclaim_trigger_static,
                                    std::memory_order_release);
+        unlink_process_fn().store(&GlobalAllocator<BackendT>::unlink_process_static,
+                                  std::memory_order_release);
         backend_.init_reclaim_params();
 
         // Publish an initial heartbeat immediately after init_reclaim_params
@@ -488,6 +500,7 @@ public:
         }
 
         initialized_ = true;
+        init_pid_ = ::getpid();
         ensure_thread_init();
 
         ReclaimMode mode = parse_reclaim_mode_from_env();
@@ -622,6 +635,21 @@ public:
             ksl.seg_dir_huge_offset = layout->seg_dir_huge_offset;
             ksl.total_size = layout->total_shared_size;
         } else {
+            // Defensive: verify magic before using the metadata region.
+            // k>0 path computes offsets locally (does not read them from
+            // shm), so a wrong magic is not directly harmful today.
+            // However, checking it guards against future changes that
+            // might read shm fields, and catches truncated/corrupted
+            // shm early with a clear diagnostic instead of a cryptic
+            // SIGSEGV deep in the offset arithmetic. (TODO §1.8)
+            auto* layout = reinterpret_cast<SharedLayout*>(metadata_base);
+            if (layout->magic != SharedLayout::MAGIC) {
+                LOG_WARN("wire_up_process: P" << k
+                         << " metadata magic mismatch (stored=0x" << std::hex
+                         << layout->magic << " expected=0x" << SharedLayout::MAGIC
+                         << std::dec << ") — skipping wire_up");
+                return;
+            }
             ksl = compute_distributed_shared_region_layout<typename BackendT::AllocatorShared>(
                 k, static_cast<int>(MAX_PROCESSES),
                 backend_.config_.huge_slots[k],
@@ -848,6 +876,7 @@ public:
         reclaim_fn_small().store(nullptr, std::memory_order_release);
         reclaim_fn_large().store(nullptr, std::memory_order_release);
         reclaim_trigger_fn().store(nullptr, std::memory_order_release);
+        unlink_process_fn().store(nullptr, std::memory_order_release);
         set_reclaim_mode(ReclaimMode::ASYNC);
         reclaim_lock().store(false, std::memory_order_release);
         reclaim_creator_pid_ = 0;  // clear so init() won't misdetect fork-child
@@ -1212,6 +1241,9 @@ public:
     static bool grow_huge_static() {
         return GlobalAllocator<BackendT>::get().grow_segment(2);
     }
+    static void unlink_process_static(int dead_pid) {
+        GlobalAllocator<BackendT>::get().unlink_process_slab(dead_pid);
+    }
 
     static bool check_remote_segments_static() {
         GlobalAllocator<BackendT>::get().check_remote_segments();
@@ -1369,11 +1401,12 @@ public:
                         if (block_index >= total_blocks) break;
 
                         SlabIndex<B> slab_idx(slabs.segment_global_start(rank_, seg) + i);
-                        Offset<B> offset = data.from_block(class_, slab_idx,
+                        auto offset_opt = data.from_block(class_, slab_idx,
                             Bit(u6(static_cast<uint8_t>(col)),
                                 u6(static_cast<uint8_t>(row))));
+                        if (!offset_opt) continue;
                         void* ptr = reinterpret_cast<void*>(
-                            reinterpret_cast<char*>(data.base_) + offset.get());
+                            reinterpret_cast<char*>(data.base_) + offset_opt->get());
 
                         hints.push_back({ptr, class_.size(), occupancy});
                         if (hints.size() >= max_hints) return;
@@ -1591,6 +1624,9 @@ public:
     }
 
     Allocator<void, void>& current_allocator() {
+        // Fork-child detection is in init() (covers all entry points:
+        // malloc/free/publish/lookup/init_thread). No getpid() here
+        // to keep the hot path syscall-free. (PR #25 P2-2/P3)
         init();
         ensure_thread_init();
         if (!tl_allocator_ptr_) {
@@ -1684,7 +1720,28 @@ public:
     }
 
     void* memalign(size_t size, size_t alignment) {
+        // Validate alignment: must be power-of-2 and >= 1.
+        // Non-power-of-2 makes the ~(alignment-1) mask meaningless (UB).
+        // alignment=0 is invalid (division by zero in mask).
+        // Unlike glibc which accepts alignment < sizeof(void*), we allow
+        // any power-of-2 >= 1 (1/2/4/8/...) — the allocator's smallest
+        // block is 8 bytes so sub-pointer alignments are harmless.
+        // (PR #25 P3: removed sizeof(void*) minimum to match glibc behavior)
+        if (alignment == 0 ||
+            (alignment & (alignment - 1)) != 0) {
+            LOG_WARN("memalign: invalid alignment=" << alignment
+                     << " (must be power-of-2 and >= 1)");
+            return nullptr;
+        }
+
+        // Overflow check: size + alignment - 1 must not wrap.
+        if (size > SIZE_MAX - alignment + 1) {
+            LOG_WARN("memalign: size+alignment overflow, size=" << size
+                     << " alignment=" << alignment);
+            return nullptr;
+        }
         size_t aligned_size = size + alignment - 1;
+
         void* ptr = current_allocator().allocate(aligned_size);
         if (!ptr) return nullptr;
 
@@ -1851,7 +1908,21 @@ public:
     }
 
     void unlink_process(int dead_pid) {
+        // Range guard: dead_pid indexes std::array<..., MAX_PROCESSES> members
+        // below. This is a public API (and unlink_process_slab is also reached
+        // via the unlink_process_fn callback), so an out-of-range pid is UB,
+        // not an internal invariant. Reject it early, matching find_process's
+        // pid<0 → return -1 contract. (PR #25 P2)
+        if (dead_pid < 0 || dead_pid >= static_cast<int>(MAX_PROCESSES)) {
+            LOG_WARN("unlink_process: dead_pid " << dead_pid
+                     << " out of range [0, " << MAX_PROCESSES << ") — ignoring");
+            return;
+        }
         backend_.unlink_process_shms(dead_pid);
+        // unlink_process_shms now calls unlink_process_slab() via the
+        // unlink_process_fn callback, so slab metadata is cleared there.
+        // The shared_ptrs_ cleanup below is still needed for the GlobalAllocator's
+        // own bookkeeping (the callback only clears Slab metadata).
         distributed_shared_ptrs_[dead_pid] = nullptr;
         small_shared_ptrs_[dead_pid] = nullptr;
         large_shared_ptrs_[dead_pid] = nullptr;
@@ -1860,6 +1931,50 @@ public:
         help_array_ptrs_[dead_pid] = nullptr;
         help_data_ptrs_[dead_pid] = nullptr;
         published_registry_ptrs_[dead_pid] = nullptr;
+    }
+
+    // Clear slab metadata for a dead process. Called via unlink_process_fn
+    // callback from unlink_process_shms (backend layer). Does NOT touch
+    // cumulative[] — SlabIndex encoding depends on cumulative staying
+    // stable (find_process uses binary search on cumulative). Instead,
+    // local_slices/remote_slices for the dead pid are zeroed so that
+    // free_offset's base_==nullptr guard catches any stale offset and
+    // LOG_WARN-skips it (preventing both SIGSEGV and silent reuse).
+    // segment_counts and seg_slab_counts are zeroed so find_segment
+    // reports 0 segments for the dead pid.
+    void unlink_process_slab(int dead_pid) {
+        // Range guard: dead_pid indexes std::array<..., MAX_PROCESSES> members
+        // (local_slices/remote_slices/segment_counts/seg_slab_counts_). This
+        // function is exposed via the unlink_process_fn callback (a C++ API
+        // surface), so an out-of-range pid is UB, not an internal invariant.
+        // Reject it early, matching find_process's pid<0 → return -1 contract.
+        // (PR #25 P2)
+        if (dead_pid < 0 || dead_pid >= static_cast<int>(MAX_PROCESSES)) {
+            LOG_WARN("unlink_process_slab: dead_pid " << dead_pid
+                     << " out of range [0, " << MAX_PROCESSES << ") — ignoring");
+            return;
+        }
+        // Guard: slab may not be initialized yet (claim_rank runs during
+        // init, before slab metadata is populated).
+        if (!initialized_) return;
+        // Acquire reclaim_lock to synchronize with check_remote_segments
+        // (which writes slab metadata under reclaim_lock). Without this,
+        // concurrent find_process/find_segment/free_offset could read
+        // partially-cleared segment_counts/local_slices. (PR #25 P2-1)
+        acquire_reclaim_lock_blocking();
+        for (size_t s = 0; s < MAX_SEGMENTS; ++s) {
+            small_slab_.local_slices[dead_pid][s] = {};
+            small_slab_.remote_slices[dead_pid][s] = {};
+            large_slab_.local_slices[dead_pid][s] = {};
+            large_slab_.remote_slices[dead_pid][s] = {};
+        }
+        small_slab_.segment_counts[dead_pid] = 0;
+        large_slab_.segment_counts[dead_pid] = 0;
+        for (size_t s = 0; s < MAX_SEGMENTS; ++s) {
+            small_slab_.seg_slab_counts_[dead_pid][s] = 0;
+            large_slab_.seg_slab_counts_[dead_pid][s] = 0;
+        }
+        release_reclaim_lock();
     }
 
     bool is_owner() const { return backend_.is_owner_impl(); }

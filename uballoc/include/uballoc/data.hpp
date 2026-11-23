@@ -152,10 +152,15 @@ struct Data {
 
     void set_slabs(Slab<B>* s) { slabs_ = s; }
     
-    Offset<B> from_block(B class_, SlabIndex<B> slab, Bit block) const {
+    std::optional<Offset<B>> from_block(B class_, SlabIndex<B> slab, Bit block) const {
         uint32_t seg, seg_local;
         if (slabs_) {
             int pid = slabs_->find_process(slab.get());
+            if (pid < 0) {
+                // Out-of-range slab index — return nullopt so the caller
+                // (pop) returns nullptr to the user. (PR #25 P1-2)
+                return std::nullopt;
+            }
             size_t local_idx = slab.get() - slabs_->cumulative[pid];
             auto loc = slabs_->find_segment(pid, local_idx);
             // per-process seg → global seg (pid * MAX_SEGMENTS + seg_in_pid)
@@ -174,7 +179,7 @@ struct Data {
                         + static_cast<uint64_t>(block) * class_.size();
         return Offset<B>(offset + B::SLAB_SIZE);
     }
-    
+
     SlabIndex<B> into_index(Offset<B> offset) const {
         uint64_t raw = offset.get() - B::SLAB_SIZE;
         uint32_t seg = segment_va_size_ > 0

@@ -328,8 +328,9 @@ void recover_heap_remote(ThreadId id, Heap<B>& heap,
     if (!remote.detect(id, version, help)) {
         uint8_t class_raw = heap.slabs->local(index).class_.load(std::memory_order_relaxed);
         B bclass = B::from_index(class_raw).value_or(B());
-        Offset<B> offset = heap.data->from_block(bclass, index, Bit());
-        heap.free_offset(id, offset);
+        auto offset_opt = heap.data->from_block(bclass, index, Bit());
+        if (!offset_opt) return;
+        heap.free_offset(id, *offset_opt);
         return;
     }
 
@@ -406,8 +407,9 @@ void recover_heap_remote_distributed(ThreadId id, Heap<B>& heap,
     if (!remote.detect_distributed(id, version, help)) {
         uint8_t class_raw = heap.slabs->local(index).class_.load(std::memory_order_relaxed);
         B bclass = B::from_index(class_raw).value_or(B());
-        Offset<B> offset = heap.data->from_block(bclass, index, Bit());
-        heap.free_offset(id, offset);
+        auto offset_opt = heap.data->from_block(bclass, index, Bit());
+        if (!offset_opt) return;
+        heap.free_offset(id, *offset_opt);
         return;
     }
 

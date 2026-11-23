@@ -64,6 +64,19 @@ inline std::atomic<ReclaimTriggerFn>& reclaim_trigger_fn() {
     return fn;
 }
 
+// Slab metadata cleanup for a dead process. Called from
+// DistributedShmBackend::unlink_process_shms (backend layer) to notify
+// the GlobalAllocator (global layer) that a process's slab metadata
+// (cumulative, local_slices, remote_slices, segment_counts) should be
+// cleared. Without this, find_process() can still return the dead pid,
+// and freed offsets in that pid's slab range are silently leaked.
+using UnlinkProcessFn = void(*)(int);
+
+inline std::atomic<UnlinkProcessFn>& unlink_process_fn() {
+    static std::atomic<UnlinkProcessFn> fn{nullptr};
+    return fn;
+}
+
 enum class AffinityMode : size_t {
     Strict     = 0,
     ReuseFirst = 1,

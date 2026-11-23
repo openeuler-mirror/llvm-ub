@@ -1242,6 +1242,22 @@ public:
         SegmentEntry& entry = segments_[rank_][bracket][seg_idx];
         if (entry.state != SegmentEntry::State::LIVE) return;
 
+        // Re-check live_slab_count under no lock: scan_all_segments_collect
+        // (ReclaimThread) may have enqueued this segment for detach based on
+        // a stale live_slab_count==0 reading; between collect and execute,
+        // an allocation may have bumped it back above 0. Detaching a segment
+        // with live slabs would leak those slabs AND, on UBSE, leave the
+        // device fd open (Bug 2) → shm_unlink fails (1005).
+        if (bracket < 2) {
+            char* seg_base = static_cast<char*>(entry.region.address);
+            if (seg_base) {
+                SegmentHeader* hdr = reinterpret_cast<SegmentHeader*>(seg_base);
+                if (hdr->live_slab_count.load(std::memory_order_acquire) > 0) {
+                    return;  // Re-acquired between collect and execute.
+                }
+            }
+        }
+
         entry.state = SegmentEntry::State::DETACHING;
 
         char* seg_base = static_cast<char*>(entry.region.address);
@@ -1275,10 +1291,16 @@ public:
         if (entry.handle != ShmProviderT::INVALID_HANDLE) {
             if constexpr (ShmProviderT::is_single_node) {
                 ShmProviderT::shm_close_fd(entry.handle);
+                entry.handle = ShmProviderT::INVALID_HANDLE;
             }
-            // UBSE: fd closed in delete_segment after anon remap (fault
-            // handler may need it for rescue during the munmap window).
-            entry.handle = ShmProviderT::INVALID_HANDLE;
+            // UBSE: keep entry.handle VALID — the device fd is closed
+            // later in delete_segment (decay2, after anon remap so the
+            // fault handler can still rescue Window A faults during the
+            // munmap window) or in detach_all_regions (reset, via
+            // detach_with_refcount). Clobbering the handle here would
+            // leak the device fd AND cause detach_all_regions to skip
+            // detach_with_refcount (handle==INVALID guard), leaving the
+            // node-level borrow unreleased → shm_unlink fails (1005).
         }
 
         SegmentDirectory* dir = segment_directory(rank_, bracket);
@@ -1378,7 +1400,9 @@ public:
                 } else {
                     LOG_ERROR("delete_segment: re-mmap anonymous failed, "
                              << "bracket=" << bracket << " seg=" << seg_idx
-                             << " errno=" << errno);
+                             << " errno=" << errno
+                             << " (original mapping already munmapped; "
+                             << "continuing would SIGSEGV)");
                 }
 
                 // Close device fd. fh_invalidate_segment closes the fd
@@ -2454,9 +2478,13 @@ public:
                 if (dir) {
                     // Read from segment directory — has ALL segments
                     // for this rank, not just the ones we attached.
+                    // Collect by name (not ready flag): a DETACHED segment
+                    // (reclaim decay1 fired) has ready==0 but the shm still
+                    // exists in the daemon and must be unlinked. Skipping
+                    // it here would miss it in unlink_node_shms → shm_unlink
+                    // fails (1005 active mmap).
                     for (size_t s = 0; s < MAX_SEGMENTS; ++s) {
-                        if (dir->descs[s].ready.load(std::memory_order_acquire) == 1 &&
-                            dir->descs[s].name[0] != '\0') {
+                        if (dir->descs[s].name[0] != '\0') {
                             node_shm_names_.push_back(dir->descs[s].name);
                         }
                     }
@@ -2924,6 +2952,13 @@ public:
         }
 
         is_owner_for_process_[dead_pid] = false;
+
+        // Notify the global layer to clear slab metadata for this dead
+        // process. Without this, find_process() can still return the
+        // dead pid, and freed offsets in that pid's slab range are
+        // silently leaked (TODO §1.3).
+        auto fn = unlink_process_fn().load(std::memory_order_acquire);
+        if (fn) fn(dead_pid);
     }
 
     ~DistributedShmBackend() {

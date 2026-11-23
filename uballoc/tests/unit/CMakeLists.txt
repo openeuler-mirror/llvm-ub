@@ -27,6 +27,7 @@ set(UBALLOC_UNIT_TEST_TARGETS
     test_ar14_ubse_provider
     test_ar15_cleanup
     test_ar23_cleanup_hygiene
+    test_ar27_p0_correctness
     test_grow_2gb)
 
 foreach(_target ${UBALLOC_UNIT_TEST_TARGETS})

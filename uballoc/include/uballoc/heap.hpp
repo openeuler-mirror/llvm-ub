@@ -413,8 +413,9 @@ struct Heap {
             detach(id, class_, idx);
         }
 
-        Offset<B> offset = data->from_block(class_, idx, block);
-        return data->template offset_to_pointer<char>(offset);
+        auto offset_opt = data->from_block(class_, idx, block);
+        if (!offset_opt) return nullptr;
+        return data->template offset_to_pointer<char>(*offset_opt);
     }
 
     std::optional<std::pair<SlabIndex<B>, Bit>> peek(ThreadId id, B class_) {
@@ -591,6 +592,11 @@ struct Heap {
         SlabIndex<B> idx = data->into_index(offset);
 
         int pid = slabs->find_process(idx.get());
+        if (pid < 0) {
+            LOG_WARN("free_offset: slab index " << idx.get()
+                     << " out of range, skipping free");
+            return;
+        }
         size_t local_idx = idx.get() - slabs->cumulative[pid];
         auto [seg, seg_local_unused] = slabs->find_segment(pid, local_idx);
         (void)seg_local_unused;
