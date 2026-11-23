@@ -417,6 +417,21 @@ struct Heap {
 
         uint32_t batch = batch_bump_pop().load(std::memory_order_relaxed);
         slabs->link(id, range->start, range->end, std::nullopt);
+        // Before overwriting unsized, return any existing unsized slabs to
+        // the global free stack. allocate_on step (a) leaves foreign-backed
+        // unsized slabs in place when their head doesn't match `node`;
+        // overwriting unsized here would orphan them (still owner-marked
+        // but unreferenced by any list → permanent leak). Pushing the chain
+        // to the global free stack keeps them allocatable by plain malloc
+        // (which is node-agnostic). The bump above already reserved a fresh
+        // range for the new node-backed segment.
+        if (auto u = owned->unsized.peek()) {
+            auto chain = owned->unsized.trace(*slabs);
+            if (!chain.empty()) {
+                shared->push(id, *slabs, chain.front(), chain.back(), help_);
+            }
+            owned->unsized.set(std::nullopt, 0);
+        }
         owned->unsized.set(range->start, batch);
         return slab_backing_node(range->start) == node;
     }

@@ -1272,11 +1272,18 @@ public:
     template<typename B>
     uint32_t slab_backing_impl(Slab<B>& slabs, SlabIndex<B> idx, int bracket) {
         int pid = slabs.find_process(idx.get());
+        // find_process returns -1 on out-of-range idx; guard before using
+        // it as an array subscript (matches segment.hpp:176, heap.hpp:713).
+        // node_index_of() is a public C API reachable with arbitrary ptrs.
+        if (pid < 0 || pid >= static_cast<int>(MAX_PROCESSES)) return UINT32_MAX;
         size_t local_idx = idx.get() - slabs.cumulative[pid];
         auto loc = slabs.find_segment(pid, local_idx);
         if (loc.seg >= MAX_SEGMENTS) return UINT32_MAX;
         SegmentDirectory* dir = backend_.segment_directory(pid, bracket);
         if (!dir || static_cast<size_t>(loc.seg) >= MAX_SEGMENTS) return UINT32_MAX;
+        // Reject unready descriptors: provider_node is zero-initialized
+        // before ready is published, which would be misread as "node 0".
+        if (dir->descs[loc.seg].ready.load(std::memory_order_acquire) == 0) return UINT32_MAX;
         return dir->descs[loc.seg].provider_node;
     }
     static bool grow_huge_static() {

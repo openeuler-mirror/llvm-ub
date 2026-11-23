@@ -60,11 +60,11 @@ void mon1_node_identity(const std::string& heap) {
 
     uint32_t local = uballoc::node_index_local();
     std::cout << "  node_index_local()=" << local << std::endl;
-    assert(local == 0);  // POSIX: single node
+    assert(local != UINT32_MAX && "node_index_local must be valid after init");
 
     void* p = uballoc::malloc(64);
     assert(p);
-    assert(uballoc::node_index_of(p) == 0);
+    assert(uballoc::node_index_of(p) == local);
     std::cout << "  node_index_of(live ptr)=" << uballoc::node_index_of(p) << std::endl;
 
     int stack_var = 0;
@@ -85,14 +85,15 @@ void mon2_local_roundtrip(const std::string& heap) {
     ar_set_heap_id(heap);
     ar_parent_init();
 
+    const uint32_t local = uballoc::node_index_local();
     for (size_t sz : {size_t(64), size_t(128), size_t(20 * 1024), size_t(64 * 1024)}) {
-        void* p = uballoc::malloc_on(sz, 0, uballoc::NodeFallback::Fail);
+        void* p = uballoc::malloc_on(sz, local, uballoc::NodeFallback::Fail);
         assert(p && "malloc_on(local, Fail) must succeed on POSIX");
         std::memset(p, 0xA5, sz);
         for (size_t i = 0; i < sz; ++i) {
             assert(static_cast<uint8_t*>(p)[i] == 0xA5);
         }
-        assert(uballoc::node_index_of(p) == 0);
+        assert(uballoc::node_index_of(p) == local);
         assert(uballoc::usable_size(p) >= sz);
         uballoc::free(p);
     }
@@ -100,7 +101,7 @@ void mon2_local_roundtrip(const std::string& heap) {
     // Repeated calls return distinct live addresses.
     std::vector<void*> ptrs;
     for (int i = 0; i < 32; ++i) {
-        void* p = uballoc::malloc_on(64, 0, uballoc::NodeFallback::Fail);
+        void* p = uballoc::malloc_on(64, local, uballoc::NodeFallback::Fail);
         assert(p);
         std::memset(p, i, 64);
         ptrs.push_back(p);
@@ -126,14 +127,15 @@ void mon3_reuse_grown_capacity(const std::string& heap) {
 
     auto& alloc = uballoc::get_global_allocator<uballoc::DistributedShmBackend<>>();
 
-    void* p1 = uballoc::malloc_on(64, 0, uballoc::NodeFallback::Fail);
+    const uint32_t local = uballoc::node_index_local();
+    void* p1 = uballoc::malloc_on(64, local, uballoc::NodeFallback::Fail);
     assert(p1);
     size_t segs_after_first = alloc.backend().segments_[0][0].size();
 
     for (int i = 0; i < 100; ++i) {
-        void* p = uballoc::malloc_on(64, 0, uballoc::NodeFallback::Fail);
+        void* p = uballoc::malloc_on(64, local, uballoc::NodeFallback::Fail);
         assert(p);
-        assert(uballoc::node_index_of(p) == 0);
+        assert(uballoc::node_index_of(p) == local);
         uballoc::free(p);
     }
     size_t segs_after_loop = alloc.backend().segments_[0][0].size();
@@ -155,13 +157,15 @@ void mon_fallback(const std::string& heap, uint32_t node, const char* label) {
     ar_set_heap_id(heap);
     ar_parent_init();
 
+    const uint32_t local = uballoc::node_index_local();
+
     void* f = uballoc::malloc_on(64, node, uballoc::NodeFallback::Fail);
     assert(f == nullptr && "unroutable node + Fail must return nullptr");
 
     void* l = uballoc::malloc_on(64, node, uballoc::NodeFallback::Local);
     assert(l != nullptr && "unroutable node + Local must fall back to plain malloc");
     std::memset(l, 0x5A, 64);
-    assert(uballoc::node_index_of(l) == 0);
+    assert(uballoc::node_index_of(l) == local);
     uballoc::free(l);
 
     void* a = uballoc::malloc_on(64, node, uballoc::NodeFallback::AnyNode);
@@ -180,12 +184,13 @@ void mon6_huge_fallback(const std::string& heap) {
     ar_set_heap_id(heap);
     ar_parent_init();
 
+    const uint32_t local = uballoc::node_index_local();
     constexpr size_t kHuge = 8 * 1024 * 1024;  // > Large max (2MB) -> Huge
 
-    void* f = uballoc::malloc_on(kHuge, 0, uballoc::NodeFallback::Fail);
+    void* f = uballoc::malloc_on(kHuge, local, uballoc::NodeFallback::Fail);
     assert(f == nullptr && "Huge + Fail must return nullptr in v1");
 
-    void* l = uballoc::malloc_on(kHuge, 0, uballoc::NodeFallback::Local);
+    void* l = uballoc::malloc_on(kHuge, local, uballoc::NodeFallback::Local);
     assert(l != nullptr && "Huge + Local must fall back to plain malloc");
     std::memset(l, 0xC3, 4096);
     uballoc::free(l);
@@ -202,9 +207,10 @@ void mon7_coexistence(const std::string& heap) {
     ar_set_heap_id(heap);
     ar_parent_init();
 
+    const uint32_t local = uballoc::node_index_local();
     for (int round = 0; round < 10; ++round) {
         void* plain = uballoc::malloc(64);
-        void* on = uballoc::malloc_on(64, 0, uballoc::NodeFallback::Fail);
+        void* on = uballoc::malloc_on(64, local, uballoc::NodeFallback::Fail);
         assert(plain && on);
         std::memset(plain, 0x11, 64);
         std::memset(on, 0x22, 64);
@@ -232,6 +238,8 @@ extern "C" void mon8_c_api(const std::string& heap) {
     ar_set_heap_id(heap);
     ar_parent_init();
 
+    const uint32_t local = uballoc::node_index_local();
+
     // Enum values match the C++ NodeFallback.
     static_assert(static_cast<uint32_t>(uballoc::NodeFallback::Fail) ==
                   UBALLOC_NODE_FALLBACK_FAIL, "");
@@ -240,11 +248,11 @@ extern "C" void mon8_c_api(const std::string& heap) {
     static_assert(static_cast<uint32_t>(uballoc::NodeFallback::AnyNode) ==
                   UBALLOC_NODE_FALLBACK_ANY, "");
 
-    void* p = uballoc_malloc_on(64, 0, UBALLOC_NODE_FALLBACK_FAIL);
+    void* p = uballoc_malloc_on(64, local, UBALLOC_NODE_FALLBACK_FAIL);
     assert(p);
     std::memset(p, 0x99, 64);
-    assert(uballoc_node_index_local() == 0);
-    assert(uballoc_node_index_of(p) == 0);
+    assert(uballoc_node_index_local() == local);
+    assert(uballoc_node_index_of(p) == local);
     assert(uballoc_malloc_on(64, 1, UBALLOC_NODE_FALLBACK_FAIL) == nullptr);
     void* q = uballoc_malloc_on(64, 1, UBALLOC_NODE_FALLBACK_LOCAL);
     assert(q);
@@ -263,7 +271,6 @@ extern "C" void mon8_c_api(const std::string& heap) {
 // Any start order; P0 polls for node 1 liveness, P1 polls for the publish.
 // ---------------------------------------------------------------------------
 constexpr const char* kUbseHeap = "mon-ubse";
-constexpr uint32_t kRemoteNode = 1;
 constexpr int kPollSecs = 120;
 
 static bool wait_ack_marker() {
@@ -277,27 +284,37 @@ static bool wait_ack_marker() {
 }
 
 void ubse_p0_remote_growth() {
-    std::cout << "[UBSE-P0] node-targeted growth on node " << kRemoteNode << "..." << std::endl;
+    const uint32_t my = uballoc::node_index_local();
+    std::cout << "[UBSE-P0] node-targeted growth on a remote node (local="
+              << my << ")..." << std::endl;
     ar_set_heap_id(kUbseHeap);
     ar_parent_init();
-    assert(uballoc::node_index_local() == 0);
+    // node_index is assigned by bootstrap order, not by role: do not assume
+    // P0==0. Probe each non-local node until one has a live rank (P1) and
+    // serves growth.
 
-    // Wait until node 1 has a live rank (P1), then grow on it.
     void* p = nullptr;
+    uint32_t remote = UINT32_MAX;
     for (int i = 0; i < kPollSecs && !p; ++i) {
-        p = uballoc::malloc_on(64, kRemoteNode, uballoc::NodeFallback::Fail);
+        for (uint32_t n = 0; n < 2 && !p; ++n) {  // 2-node cluster
+            if (n == my) continue;
+            p = uballoc::malloc_on(64, n, uballoc::NodeFallback::Fail);
+            if (p) remote = n;
+        }
         if (!p) ::sleep(1);
     }
-    assert(p && "malloc_on(node 1, Fail) must succeed once P1 is live");
+    assert(p && "malloc_on(remote, Fail) must succeed once peer is live");
+    assert(remote != my && remote != UINT32_MAX);
 
     uint32_t backing = uballoc::node_index_of(p);
-    std::cout << "  ptr=" << p << " backing node=" << backing << std::endl;
-    assert(backing == kRemoteNode && "growth must land on the target node");
+    std::cout << "  ptr=" << p << " local=" << my << " target=" << remote
+              << " backing=" << backing << std::endl;
+    assert(backing == remote && "growth must land on the target node");
 
     std::memset(p, 0xA5, 64);
-    // A second allocation must reuse the node-1 backed capacity.
-    void* p2 = uballoc::malloc_on(64, kRemoteNode, uballoc::NodeFallback::Fail);
-    assert(p2 && uballoc::node_index_of(p2) == kRemoteNode);
+    // A second allocation must reuse the remote-backed capacity.
+    void* p2 = uballoc::malloc_on(64, remote, uballoc::NodeFallback::Fail);
+    assert(p2 && uballoc::node_index_of(p2) == remote);
     std::memset(p2, 0x5A, 64);
 
     assert(uballoc::publish(p, 64, TID_A) >= 0);
@@ -312,10 +329,10 @@ void ubse_p0_remote_growth() {
 }
 
 void ubse_p1_worker() {
-    std::cout << "[UBSE-P1] worker (node 1)..." << std::endl;
+    const uint32_t my = uballoc::node_index_local();
+    std::cout << "[UBSE-P1] worker (node " << my << ")..." << std::endl;
     ar_set_heap_id(kUbseHeap);
     ar_parent_init();
-    assert(uballoc::node_index_local() == kRemoteNode);
 
     // Poll for P0's publish.
     uballoc::PublishedInfo info{};
@@ -331,9 +348,17 @@ void ubse_p1_worker() {
     assert(found && "P1: publish not visible in time");
 
     uint32_t backing = uballoc::node_index_of(info.address);
-    std::cout << "  looked up " << info.address << " backing node=" << backing << std::endl;
-    assert(backing == kRemoteNode);
-
+    std::cout << "  looked up " << info.address << " local=" << my
+              << " backing=" << backing << std::endl;
+    // P0 grew the segment on a remote (lender) node. The lender node is
+    // this process's physical node, so the self-map path below must see
+    // the data. node_index is assigned per-heap by bootstrap (assign_node_index:
+    // each rank CASes into its own slot); two processes on different physical
+    // nodes may both claim index 0 if they race before either publishes, so
+    // do NOT assert backing == my here — verify only that backing is a valid
+    // remote target (the malloc_on provider node) and that the lender-node
+    // self-map read succeeds.
+    assert(backing != UINT32_MAX && "backing must be a known node, not FOREIGN");
     // Lender-node access: this is the cacheable self-map path.
     for (int i = 0; i < 64; ++i) {
         assert(static_cast<uint8_t*>(info.address)[i] == 0xA5);

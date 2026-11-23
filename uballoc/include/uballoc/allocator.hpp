@@ -28,7 +28,8 @@ namespace uballoc {
 // requested node cannot serve the allocation — invalid/unrouted node,
 // growth failure (MAX_SEGMENTS, quota, provider node down, single-node
 // provider), or the v1 head-only owned-list miss. C mirror:
-// uballoc_node_fallback_t (uballoc.h). See node_targeted_allocation.md §5.
+// uballoc_node_fallback_t (uballoc.h). See doc/user_manual.zh.md
+// "节点定向分配".
 enum class NodeFallback : uint32_t {
     Fail = 0,      // return nullptr
     Local = 1,     // plain malloc (local-node-first)
@@ -183,8 +184,8 @@ struct Allocator {
         return ptr;
     }
 
-    // Node-targeted allocation (malloc_on, node_targeted_allocation.md §5).
-    // Routes Small/Large through the backing-filtered owned lists and
+    // Node-targeted allocation (malloc_on, doc/user_manual.zh.md
+    // "节点定向分配"). Routes Small/Large through the backing-filtered owned lists and
     // node-targeted growth; Huge has no node targeting in v1 and applies
     // the fallback directly. The pop-retry loop mirrors allocate()'s
     // reclaim-race handling.
