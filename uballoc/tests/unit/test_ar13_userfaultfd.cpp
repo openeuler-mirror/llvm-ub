@@ -39,6 +39,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>      // setrlimit(RLIMIT_CORE, 0) — disable core dump
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -341,6 +342,21 @@ void dt13_5_6_seg_not_in_dir(const std::string& heap_id) {
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
+        // Disable core dumps BEFORE any UBSE-touching code. If the child
+        // later receives SIGBUS (from uffd_poison's UFFDIO_POISON, or from
+        // UBSE hardware MCE on an unmapped VA), the default action is
+        // terminate + core dump. On the UBSE backend, do_coredump() walks
+        // the child's VMAs with get_dump_page() → __get_user_pages(), which
+        // faults on UBSE-mmap'd pages; the UBSE driver's UDMA request times
+        // out (ret=-110) but the kernel keeps retrying, soft-locking the
+        // CPU in TASK_UNINTERRUPTIBLE state. SIGKILL cannot interrupt this
+        // path, so the child becomes an unkillable 99%-CPU zombie that
+        // holds its UBSE shms forever (blocking daemon unexport).
+        // RLIMIT_CORE=0 makes the default SIGBUS action "terminate" only —
+        // no do_coredump() → no UBSE page-fault deadlock.
+        struct rlimit rl{0, 0};
+        ::setrlimit(RLIMIT_CORE, &rl);
+
         // Redirect stdout + stderr → logpipe so parent can capture
         // uffd_poison log (LOG_WARN may go to either).
         ::dup2(logpipe[1], STDOUT_FILENO);

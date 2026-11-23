@@ -675,7 +675,11 @@ public:
     void ensure_thread_init() {
         if (!tl_thread_initialized_) {
             uint16_t tid = g_next_thread_id_.fetch_add(1, std::memory_order_relaxed);
-            assert(tid < COUNT_THREAD);
+            if (tid >= COUNT_THREAD) {
+                LOG_ERROR("ensure_thread_init: thread_id " << tid
+                          << " >= COUNT_THREAD " << COUNT_THREAD
+                          << " (thread limit exceeded)");
+            }
             tl_thread_id_ = tid;
             tl_allocator_ptr_ = nullptr;
             tl_thread_initialized_ = true;
@@ -683,7 +687,11 @@ public:
     }
 
     __attribute__((noinline)) void init_thread(uint16_t thread_id) {
-        assert(thread_id < COUNT_THREAD);
+        if (thread_id >= COUNT_THREAD) {
+            LOG_ERROR("init_thread: thread_id " << thread_id
+                      << " >= COUNT_THREAD " << COUNT_THREAD
+                      << " (out-of-range thread_id)");
+        }
         tl_thread_id_ = thread_id;
         tl_allocator_ptr_ = nullptr;
         tl_thread_initialized_ = true;

@@ -30,7 +30,11 @@ public:
     constexpr ThreadId() : id_(1) {}  // Default to 0 (stored as 1)
     
     constexpr explicit ThreadId(uint16_t id) : id_(id + 1) {
-        assert(id < COUNT_THREAD);
+        // Runtime check that survives release builds (assert is compiled
+        // out under -DNDEBUG). __builtin_trap is constexpr-compatible
+        // and aborts immediately, preventing silent OOB writes to
+        // small_owned_[tid] etc. (PR #23 review P2)
+        if (id >= COUNT_THREAD) __builtin_trap();
     }
     
     constexpr uint16_t get() const { return id_ - 1; }

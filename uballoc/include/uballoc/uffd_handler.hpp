@@ -44,6 +44,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <poll.h>
+#include <signal.h>            // pthread_sigmask (block SIGBUS in handler thread)
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
@@ -382,6 +383,20 @@ inline uintptr_t uffd_data_va(int k, int bracket, int s) {
 
 template<typename ShmProviderT>
 void uffd_handler_thread() {
+    // Block SIGBUS in this thread. uffd_poison() delivers SIGBUS to the
+    // FAULTING thread (the one that triggered the page fault), not to the
+    // handler thread. If UBSE hardware delivers BUS_MCEERR_AR to this
+    // handler thread instead (observed on UBSE backends), the thread dies,
+    // enters do_coredump → coredump_task_exit, and deadlocks: the faulting
+    // thread keeps re-faulting (no handler to resolve it), while the
+    // handler thread blocks in coredump_task_exit waiting for it to exit.
+    // Blocking SIGBUS here ensures the handler thread is never the target;
+    // SIGBUS is delivered only to the faulting thread as designed.
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGBUS);
+    ::pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+
     LOG_INFO("uffd handler thread started");
 
     while (g_uffd_running.load(std::memory_order_acquire)) {

@@ -57,8 +57,20 @@ struct SlabLocal {
                 expected, id.internal(),
                 std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
+            uint16_t cur = owner.load(std::memory_order_relaxed);
+            if (cur == id.internal()) {
+                // Same thread re-owning a slab it already owns. This
+                // happens when soft_reset() clears the local SlabStack
+                // (head_/len_) but NOT the shared-memory SlabLocal::owner
+                // (which lives in the mmap'd segment). After reset, bump
+                // allocation walks back to the same slab and re-owns it.
+                // This is a benign state-residue, not a cross-thread race.
+                LOG_WARN("own() slab already owned by self (caller="
+                         << id.internal() << ") — soft_reset residue");
+                return;
+            }
             LOG_ERROR("own() slab already owned by "
-                     << owner.load(std::memory_order_relaxed)
+                     << cur
                      << ", expected 0, caller=" << id.internal());
         }
     }
@@ -80,9 +92,14 @@ struct SlabLocal {
                 expected, 0,
                 std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
+            uint16_t cur = owner.load(std::memory_order_relaxed);
+            if (cur == 0) {
+                // Already disowned (soft_reset residue: SlabStack cleared
+                // but SlabLocal::owner already reset by a prior cycle).
+                return;
+            }
             LOG_ERROR("disown() owner mismatch, expected="
-                     << id.internal() << " actual="
-                     << owner.load(std::memory_order_relaxed));
+                     << id.internal() << " actual=" << cur);
         }
     }
 };

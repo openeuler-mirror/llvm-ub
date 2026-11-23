@@ -118,11 +118,23 @@ fi
 # would misfire on a shm whose name happens to contain "ERROR". When the query
 # does not yield a valid table, exit non-zero so callers (run_examples.sh's
 # cleanup()) can distinguish "cleaned successfully" from "could not query".
-if ! echo "$RAW_OUTPUT" | grep -q "borrow_node"; then
+#
+# Use bash pattern matching ([[ ... == *...* ]]) instead of `echo | grep -q`:
+# `grep -q` closes its stdin once it finds a match; when the producer is a
+# large `echo "$BIG_VAR"`, the write side receives SIGPIPE and returns 141.
+# Under `set -o pipefail` this is misreported as a failed pipeline, causing
+# the script to falsely abort with "ubsectl did not return a valid table".
+# Pattern matching reads the whole variable in-process — no pipe, no SIGPIPE.
+if [[ "$RAW_OUTPUT" != *borrow_node* ]]; then
     echo "  ERROR: ubsectl did not return a valid table (likely permission"
     echo "  denied, UBS_ERR_PERMISSION_DENIED=30, or ubsectl unavailable)."
     echo "  First non-empty line of output:"
-    echo "$RAW_OUTPUT" | grep -v '^[[:space:]]*$' | head -1 | sed 's/^/    /'
+    while IFS= read -r line; do
+        if [[ "$line" =~ [[:space:]]*[^[:space:]] ]]; then
+            echo "    ${line#"${line%%[![:space:]]*}"}"
+            break
+        fi
+    done <<< "$RAW_OUTPUT"
     echo "  Cannot discover/clean up residual shms. Aborting cleanup."
     exit 2
 fi
