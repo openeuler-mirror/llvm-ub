@@ -1908,6 +1908,16 @@ public:
     }
 
     void unlink_process(int dead_pid) {
+        // Range guard: dead_pid indexes std::array<..., MAX_PROCESSES> members
+        // below. This is a public API (and unlink_process_slab is also reached
+        // via the unlink_process_fn callback), so an out-of-range pid is UB,
+        // not an internal invariant. Reject it early, matching find_process's
+        // pid<0 → return -1 contract. (PR #25 P2)
+        if (dead_pid < 0 || dead_pid >= static_cast<int>(MAX_PROCESSES)) {
+            LOG_WARN("unlink_process: dead_pid " << dead_pid
+                     << " out of range [0, " << MAX_PROCESSES << ") — ignoring");
+            return;
+        }
         backend_.unlink_process_shms(dead_pid);
         // unlink_process_shms now calls unlink_process_slab() via the
         // unlink_process_fn callback, so slab metadata is cleared there.
@@ -1933,6 +1943,17 @@ public:
     // segment_counts and seg_slab_counts are zeroed so find_segment
     // reports 0 segments for the dead pid.
     void unlink_process_slab(int dead_pid) {
+        // Range guard: dead_pid indexes std::array<..., MAX_PROCESSES> members
+        // (local_slices/remote_slices/segment_counts/seg_slab_counts_). This
+        // function is exposed via the unlink_process_fn callback (a C++ API
+        // surface), so an out-of-range pid is UB, not an internal invariant.
+        // Reject it early, matching find_process's pid<0 → return -1 contract.
+        // (PR #25 P2)
+        if (dead_pid < 0 || dead_pid >= static_cast<int>(MAX_PROCESSES)) {
+            LOG_WARN("unlink_process_slab: dead_pid " << dead_pid
+                     << " out of range [0, " << MAX_PROCESSES << ") — ignoring");
+            return;
+        }
         // Guard: slab may not be initialized yet (claim_rank runs during
         // init, before slab metadata is populated).
         if (!initialized_) return;
