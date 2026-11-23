@@ -132,8 +132,82 @@ struct UBShmProvider {
     // of probing a rank x class x slab grid: the grid issues thousands of
     // daemon RPCs for names that never existed, cannot reach slabs beyond
     // its hardcoded bound, and misses heap-level shms (bootstrap).
+    //
+    // Returns the empty string for an empty heap_id: ubs_mem_shm_list_with_prefix
+    // does a bare prefix match, so an empty prefix would match every shm the
+    // daemon knows — cleanup would unlink the whole cluster. Callers must
+    // treat an empty return as "no heap" and skip listing.
     static std::string heap_shm_prefix(const std::string& heap_id) {
+        if (heap_id.empty()) {
+            LOG_WARN("heap_shm_prefix: empty heap_id — returning empty "
+                     "prefix to avoid matching all daemon shms");
+            return "";
+        }
         return "ub-" + heap_id + "-";
+    }
+
+    // True iff `name` is a shm of `heap_id` per the shm_name() /
+    // bootstrap_shm_name() grammar. ubs_mem_shm_list_with_prefix() does a
+    // bare prefix match, so a heap whose id is a strict prefix of another
+    // (e.g. "foo" vs "foo-bar") has its prefix "ub-foo-" matched by
+    // "ub-foo-bar-*" shms too — this filter rejects those before unlink.
+    //
+    // Grammar (after stripping the ub-<heap>- prefix):
+    //   bootstrap
+    //   p<digits>-(m|ds|dl|dh)(-s<digits>)?
+    static bool heap_shm_is_valid_name(const std::string& heap_id,
+                                       const std::string& name) {
+        if (heap_id.empty()) return false;
+        const std::string prefix = heap_shm_prefix(heap_id);
+        if (prefix.empty()) return false;
+        if (name.size() <= prefix.size()) return false;
+        if (name.compare(0, prefix.size(), prefix) != 0) return false;
+        const std::string s = name.substr(prefix.size());
+
+        if (s == "bootstrap") return true;
+
+        // Published registry (AR-20): <heap>-registry (chunk 0) and
+        // <heap>-registry-N (chunk N >= 1). Accepted here so the filter
+        // does not skip cross-branch registry residue on a shared cluster
+        // (a stale -registry shm would otherwise survive every cleanup and
+        // eventually corrupt a later run that reuses the same heap id).
+        if (s.compare(0, 8, "registry") == 0) {
+            if (s.size() == 8) return true;            // "registry" (chunk 0)
+            if (s[8] != '-') return false;
+            const size_t seg_start = 9;
+            size_t i = seg_start;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            if (i == seg_start) return false;          // need >=1 digit
+            return i == s.size();                       // "registry-<digits>"
+        }
+
+        // p<rank>-<class>[-s<seg>]
+        size_t i = 0;
+        if (s[i] != 'p') return false;
+        ++i;
+        const size_t rank_start = i;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+        if (i == rank_start) return false;            // need >=1 digit
+        if (i >= s.size() || s[i] != '-') return false;
+        ++i;
+        // class: m | ds | dl | dh
+        if (i + 1 > s.size()) return false;
+        if (s[i] == 'm') {
+            ++i;
+        } else if (s[i] == 'd' && i + 1 < s.size() &&
+                   (s[i+1] == 's' || s[i+1] == 'l' || s[i+1] == 'h')) {
+            i += 2;
+        } else {
+            return false;
+        }
+        if (i == s.size()) return true;               // no -s<seg>
+        if (s[i] != '-') return false;
+        if (i + 1 >= s.size() || s[i+1] != 's') return false;
+        i += 2;
+        const size_t seg_start = i;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+        if (i == seg_start) return false;             // need >=1 digit
+        return i == s.size();                         // nothing trailing
     }
 
     static Result<ShmHandle> shm_create(const std::string&name, size_t size) {

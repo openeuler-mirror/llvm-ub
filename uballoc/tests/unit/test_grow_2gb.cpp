@@ -82,10 +82,13 @@ static void child_done() {
     _exit(0);
 }
 
-// Local cleanup: test_helpers.hpp's cleanup_all_distributed_shms(1, id) only
-// covers p0 and seg<8, but fork-children run as rank>=1 and huge segs grow
-// past s7 (observed s27). Covers all ranks + seg<32. shm_unlink on non-existent
-// names is a no-op, so over-scanning is safe.
+// Local cleanup: an explicit rank×class×seg<32 grid unlink. The shared
+// cleanup_all_distributed_shms() now enumerates the heap's live shms by
+// prefix listing (covers every rank/class/segment that actually exists), so
+// this grid is no longer required for correctness — it is kept as a
+// belt-and-suspenders over-scan for this fork-heavy test (huge segs have
+// been observed at s27). shm_unlink on non-existent names is a no-op, so
+// over-scanning is safe.
 static void cleanup_grow2g_shms(const std::string& heap_id) {
     using ShmProvider = Backend::ShmProvider;
     ShmProvider::provider_init();

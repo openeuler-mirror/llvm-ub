@@ -1076,6 +1076,10 @@ static void test_reservation_concurrent_bump() {
 // borrow and retries shm_delete 100× to race the daemon's async
 // processing. Stale shms from _exit(0)'d children (which skip the
 // destructor) are cleaned up here between test functions.
+//
+// Applies heap_shm_is_valid_name() before unlink: the prefix listing is a
+// bare strncmp, so a heap id that is a strict prefix of another in this
+// list (or of a shm from a concurrent test) would pull in foreign shms.
 static void cleanup_distributed_shms() {
     using ShmProvider = uballoc::DistributedShmBackend<>::ShmProvider;
     const char* heap_ids[] = {"heap", "gdiscover", "test_suite", "pubtest", "cpubtest", "dynheap"};
@@ -1085,6 +1089,7 @@ static void cleanup_distributed_shms() {
         const auto names =
             ShmProvider::shm_list_with_prefix(ShmProvider::heap_shm_prefix(heap_id));
         for (const auto& n : names) {
+            if (!ShmProvider::heap_shm_is_valid_name(heap_id, n)) continue;
             ShmProvider::shm_unlink(n);
         }
     }

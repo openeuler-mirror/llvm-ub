@@ -375,6 +375,22 @@ int main() {
     dt23_4_prefix_isolation(other, id);  // reverse roles
     cleanup_all_distributed_shms(8, other);
     ar_pre_case_cleanup(id);
+
+    // DT23-4 real-prefix-relationship pair (PR #24 P2): two heap ids where
+    // one is a strict prefix of the other (e.g. "foo" vs "foo-bar").
+    // shm_list_with_prefix() does a bare strncmp, so cleanup of the short
+    // id would also unlink the long id's shms — only the grammar filter in
+    // cleanup_all_distributed_shms (heap_shm_is_valid_name) prevents it.
+    // The names are derived from id to stay unique across parallel runs.
+    std::string pfx_short = id + "pfx";
+    std::string pfx_long  = id + "pfx-sub";  // pfx_short is a strict prefix
+    dt23_4_prefix_isolation(pfx_short, pfx_long);
+    ar_pre_case_cleanup(pfx_short);
+    dt23_4_prefix_isolation(pfx_long, pfx_short);  // reverse roles
+    cleanup_all_distributed_shms(8, pfx_short);
+    cleanup_all_distributed_shms(8, pfx_long);
+    ar_pre_case_cleanup(id);
+
     dt23_5_repeated_cycles_zero_residue(id);
  
     cleanup_all_distributed_shms(8, id);
