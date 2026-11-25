@@ -284,11 +284,19 @@ static bool wait_ack_marker() {
 }
 
 void ubse_p0_remote_growth() {
+    // P2-t2: pre-clean stale shms from prior aborted runs (same pattern as
+    // the POSIX subset's cleanup_all_distributed_shms). Without this, stale
+    // slots/metadata swap P0/P1 roles (review P2-t2 root cause).
+    ar_pre_case_cleanup(kUbseHeap);
+    ar_pre_case_cleanup("mon-ack");
+    ar_set_heap_id(kUbseHeap);
+    ar_parent_init();
+    // P2-t1: read node_index_local() AFTER init — before init it returns a
+    // stale value from the previous heap, causing the discovery loop to
+    // skip the wrong node (review P2-t1 root cause).
     const uint32_t my = uballoc::node_index_local();
     std::cout << "[UBSE-P0] node-targeted growth on a remote node (local="
               << my << ")..." << std::endl;
-    ar_set_heap_id(kUbseHeap);
-    ar_parent_init();
     // node_index is assigned by bootstrap order, not by role: do not assume
     // P0==0. Probe each non-local node until one has a live rank (P1) and
     // serves growth.
@@ -329,10 +337,17 @@ void ubse_p0_remote_growth() {
 }
 
 void ubse_p1_worker() {
-    const uint32_t my = uballoc::node_index_local();
-    std::cout << "[UBSE-P1] worker (node " << my << ")..." << std::endl;
+    // P2-t2: pre-clean stale shms from prior aborted runs (same pattern as
+    // the POSIX subset's cleanup_all_distributed_shms). Without this, stale
+    // slots/metadata swap P0/P1 roles (review P2-t2 root cause).
+    ar_pre_case_cleanup(kUbseHeap);
+    ar_pre_case_cleanup("mon-ack");
     ar_set_heap_id(kUbseHeap);
     ar_parent_init();
+    // P2-t1: read node_index_local() AFTER init — before init it returns a
+    // stale value from the previous heap (review P2-t1 root cause).
+    const uint32_t my = uballoc::node_index_local();
+    std::cout << "[UBSE-P1] worker (node " << my << ")..." << std::endl;
 
     // Poll for P0's publish.
     uballoc::PublishedInfo info{};
