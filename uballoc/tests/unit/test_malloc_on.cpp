@@ -476,27 +476,49 @@ static void huge_cross_common(bool is_p0) {
     const std::string mk = std::string("mon-ack") + "-hm";
     const size_t bytes = huge_on_bytes();
     const int rounds = huge_on_rounds();
-    const uint32_t target = is_p0 ? kRemoteNode : 0;   // each targets the OTHER node
     const uint8_t tag = is_p0 ? 0xB0 : 0x0B;
     const char* role = is_p0 ? "P0" : "P1";
 
-    std::cout << "[UBSE-HUGE-" << role << "] " << rounds << " x "
-              << (bytes >> 30) << "GB on node " << target << "..." << std::endl;
-
     if (is_p0) {
+        ar_pre_case_cleanup(heap);
+        ar_pre_case_cleanup("mon-ack");
         ar_set_heap_id(heap);
         ar_parent_init();
         huge_mk(mk + "-start");
-        // Target node must have a live rank before the first remote grow.
-        for (int i = 0; i < 600; ++i) {
-            if (ar_alloc().backend().node_slot_id_of(kRemoteNode) != 0) break;
-            ::sleep(1);
-        }
     } else {
+        ar_pre_case_cleanup(heap);
+        ar_pre_case_cleanup("mon-ack");
         assert(huge_wait_mk(mk + "-start"));
         ar_set_heap_id(heap);
         ar_parent_init();
-        assert(uballoc::node_index_local() == 1);
+    }
+
+    // node_index is assigned by bootstrap order, not by role: do not assume
+    // P0==0. Read node_index_local() AFTER init (matches the e91bef3 +
+    // 57ebfab fix for the small/large UBSE recipe — reading it before init
+    // returns a stale value from the previous heap).
+    const uint32_t my = uballoc::node_index_local();
+    // In a 2-node cluster the peer is the only node != my.
+    uint32_t target = UINT32_MAX;
+    for (uint32_t n = 0; n < 2; ++n) {
+        if (n == my) continue;
+        target = n;
+        break;
+    }
+    assert(target != UINT32_MAX && target != my);
+
+    std::cout << "[UBSE-HUGE-" << role << "] " << rounds << " x "
+              << (bytes >> 30) << "GB on node " << target << " (local=" << my
+              << ")..." << std::endl;
+
+    if (is_p0) {
+        // Target node must have a live rank before the first remote grow.
+        // Probe the peer's bootstrap slot (set by its assign_node_index)
+        // rather than a hardcoded node index.
+        for (int i = 0; i < 600; ++i) {
+            if (ar_alloc().backend().node_slot_id_of(target) != 0) break;
+            ::sleep(1);
+        }
     }
 
     std::vector<void*> ptrs;
