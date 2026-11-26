@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <atomic>
 
+#include "thread.hpp"  // MAX_PROCESSES (for owner-field width static_assert)
+
 namespace uballoc {
 
 // ---------------------------------------------------------------------------
@@ -42,6 +44,16 @@ constexpr uint64_t PUBLISHED_ACTIVE_BIT  = 1ULL << 63;
 constexpr int      PUBLISHED_OWNER_SHIFT = 60;
 constexpr uint64_t PUBLISHED_OWNER_MASK  = 0x7ULL << 60;
 constexpr uint64_t PUBLISHED_ADDR_MASK   = (1ULL << 60) - 1;
+
+// The owner field is 3 bits (0x7 << 60), so it can only hold rank 0..7.
+// MAX_PROCESSES must therefore be <= 8, or a rank >= 8 would alias into the
+// address/active bits (silent publication corruption). Fail at compile time
+// rather than silently truncating at publish time.
+static_assert(MAX_PROCESSES <= 8,
+              "PUBLISHED_OWNER_MASK is 3 bits (0x7); MAX_PROCESSES must be <= 8 "
+              "or owner rank >= 8 would corrupt the meta word's address/active bits");
+static_assert((PUBLISHED_OWNER_MASK >> PUBLISHED_OWNER_SHIFT) >= (MAX_PROCESSES - 1),
+              "owner field width must cover the highest valid rank (MAX_PROCESSES-1)");
 
 // Default registry capacity (entries). Override via UBALLOC_MAX_TYPE_ID.
 constexpr uint32_t DEFAULT_MAX_TYPE_ID = 1'000'000;

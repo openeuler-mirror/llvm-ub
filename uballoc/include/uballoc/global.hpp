@@ -881,7 +881,33 @@ public:
         // handler thread + closes the uffd fd (the parts that matter here).
         {
             void* prev = g_uffd_ctor_bs_mmap.exchange(nullptr, std::memory_order_acq_rel);
-            (void)prev;
+            // On POSIX (is_single_node), the constructor(102)'s read-only
+            // bootstrap mmap is a SEPARATE mapping from backend_.bootstrap_ptr_
+            // (both use ::mmap(nullptr,...), so the kernel assigns different
+            // addresses). The backend's RW mmap is the one
+            // cleanup_bootstrap_mapping → unmap_bootstrap_mapping munmaps.
+            // Nulling g_uffd_ctor_bs_mmap above makes uffd_uninstall() skip its
+            // ctor_bs munmap (uffd_handler.hpp ctor_bs block) → the separate
+            // ctor_bs mapping would leak every soft_reset. Munmap it here.
+            //
+            // On UBSE, ctor_bs aliases backend_.bootstrap_ptr_ (device-backed
+            // mmap returns a fixed address for the same shm); munmap-ing it
+            // HERE (before cleanup_bootstrap_mapping reads bootstrap_block_)
+            // reproduces the test_growth fork-child SIGSEGV (read-after-munmap
+            // of bootstrap_block_). Leave it null so uffd_uninstall skips, and
+            // cleanup_bootstrap_mapping owns the single aliased munmap.
+            //
+            // The `prev != backend_.bootstrap_ptr_` guard captures the real
+            // safety condition ("only munmap if it's NOT the bootstrap_block_
+            // mapping") generically: always true on POSIX (separate mmaps),
+            // always false on UBSE (aliased) — so the is_single_node short-
+            // circuit is redundant but documents intent and lets the compiler
+            // dead-code-eliminate the branch on UBSE.
+            if (prev &&
+                BackendT::ShmProvider::is_single_node &&
+                prev != backend_.bootstrap_ptr_) {
+                ::munmap(prev, sizeof(BootstrapBlock));
+            }
         }
         uffd_uninstall(/*is_fork_child=*/false);
         fh_uninstall();
@@ -1712,10 +1738,23 @@ public:
 
         for (int k = 0; k < total_processes_; ++k) {
             if (k == rank_) continue;
-            // If attach_new_processes released Pk's metadata (slot cleared),
-            // clear dangling shared pointers so future check_remote_segments
-            // calls will re-wire Pk if it rejoins (new process reclaims slot).
-            // (registry pointers cleared in cleanup_published_registry)
+            // If attach_new_processes released Pk's metadata (slot cleared by
+            // a normal/abnormal exit of Pk, or claim_rank reclaimed the slot),
+            // the per-rank shared pointers (small/large/huge/help) still point
+            // at the now-munmapped metadata. Clear them so the
+            // `if (small_shared_ptrs_[k] != nullptr) continue` fast path below
+            // does not skip Pk forever, and wire_up_process(k) re-runs when a
+            // new process reclaims slot k. (The published registry is now a
+            // heap-level shared region, not a per-rank pointer, so it is not
+            // touched here — it is torn down by cleanup_published_registry.)
+            if (small_shared_ptrs_[k] != nullptr &&
+                backend_.metadata_address(k) == nullptr) {
+                small_shared_ptrs_[k] = nullptr;
+                large_shared_ptrs_[k] = nullptr;
+                huge_shared_ptrs_[k] = nullptr;
+                help_array_ptrs_[k] = nullptr;
+                help_data_ptrs_[k] = nullptr;
+            }
             if (small_shared_ptrs_[k] != nullptr) continue;
             if (backend_.metadata_address(k) == nullptr) continue;
             wire_up_process(k);
@@ -1935,13 +1974,30 @@ public:
             if (env) {
                 // strtoul (not atol): UBALLOC_MAX_TYPE_ID is a non-negative
                 // entry count. Using unsigned avoids the -Wsign-compare when
-                // checking against 0xFFFFFFFFULL, and strtoul reports parse
-                // errors via errno (atol silently returns 0 on garbage).
+                // checking against the capacity ceiling, and strtoul reports
+                // parse errors via errno (atol silently returns 0 on garbage).
                 errno = 0;
                 char* end = nullptr;
                 unsigned long v = std::strtoul(env, &end, 10);
-                if (end != env && *end == '\0' && v > 0 && v <= 0xFFFFFFFFULL) {
+                // The real ceiling is the VA-reserved capacity
+                // (REGISTRY_MAX_CHUNKS * REGISTRY_CHUNK_ENTRIES), NOT
+                // uint32_t's range: a value above the VA ceiling passes a
+                // 0xFFFFFFFF check but then registry_chunk_count_ exceeds
+                // REGISTRY_MAX_CHUNKS → init returns with registry_entries_
+                // null → every publish/lookup silently fails cluster-wide
+                // with only a single error log. Clamp at the real ceiling
+                // and fall back to the default on overflow instead.
+                constexpr uint64_t kMaxCap =
+                    static_cast<uint64_t>(REGISTRY_MAX_CHUNKS) *
+                    static_cast<uint64_t>(REGISTRY_CHUNK_ENTRIES);
+                if (end != env && *end == '\0' && v > 0 &&
+                    static_cast<uint64_t>(v) <= kMaxCap) {
                     cap = static_cast<uint64_t>(v);
+                } else if (end != env && *end == '\0' && v > kMaxCap) {
+                    LOG_WARN("UBALLOC_MAX_TYPE_ID=" << v
+                             << " exceeds VA reservation ceiling " << kMaxCap
+                             << " (REGISTRY_MAX_CHUNKS * REGISTRY_CHUNK_ENTRIES)"
+                             << ", falling back to default " << DEFAULT_MAX_TYPE_ID);
                 } else {
                     LOG_WARN("UBALLOC_MAX_TYPE_ID invalid, using default");
                 }
@@ -1997,10 +2053,23 @@ public:
                     static_cast<size_t>(BackendT::ShmProvider::min_shm_size));
                 std::string name = backend_.registry_shm_name(c);
                 auto res = backend_.shm_try_create_registry(name, eff);
+                // fresh_create is true only when we won the EXCLUSIVE create
+                // (the shm did not exist). On ShmExists (a leftover from a
+                // crashed prior run OR, critically, a LIVE registry still in
+                // use by rank 1..N after the original P0 exited and a new
+                // process reclaimed rank 0), we attach WITHOUT zeroing —
+                // memset-ing a live registry wipes every other process's
+                // published entries, silently breaking their
+                // lookup_by_type / lookup_by_type_blocking. Stale leftovers
+                // from a crashed run are handled by the test-cleanup
+                // shm_unlink(registry_name) path, which makes the shm not
+                // exist here → fresh create → zeroed.
+                bool fresh_create = !is_err(res);
                 if (is_err(res)) {
                     auto err = unwrap_err(res);
                     if (err.kind == ErrorKind::ShmExists) {
-                        LOG_WARN("init_published_registry: stale shm, attaching");
+                        LOG_WARN("init_published_registry: existing shm, "
+                                 "attaching WITHOUT zeroing (live or stale)");
                         res = backend_.shm_attach_registry(name);
                     }
                     if (is_err(res)) {
@@ -2029,8 +2098,14 @@ public:
                     return;
                 }
                 ch.mapping = mapped;
-                // Zero on every P0 init (fresh start = clean registry).
-                std::memset(mapped, 0, eff);
+                // Zero ONLY on a fresh exclusive create. On ShmExists-attach
+                // the registry may be live (rank 0 reclaimed after the original
+                // P0 exited while peers still publish) — zeroing would wipe
+                // their entries. Stale leftovers rely on test-cleanup
+                // shm_unlink to make the shm not-exist (→ fresh create).
+                if (fresh_create) {
+                    std::memset(mapped, 0, eff);
+                }
             }
             registry_entries_ = reinterpret_cast<PublishedEntryV2*>(
                 registry_chunks_[0].mapping);
@@ -2115,8 +2190,25 @@ public:
         if (!initialized_ || total_processes_ <= 1) return -1;
         if (!registry_entries_ || type_id >= registry_max_type_id_) return -1;
 
-        uint64_t addr_offset =
-            reinterpret_cast<uintptr_t>(ptr) - backend_.va_base_;
+        // The meta word packs the address as a 60-bit offset from va_base
+        // (PUBLISHED_ADDR_MASK = (1<<60)-1). A pointer outside the reserved
+        // VA range [va_base, va_base + VA_RESERVATION_SIZE) would produce an
+        // offset that overflows the 60-bit field and corrupts the active/owner
+        // bits (silent publication corruption + a dangling offset consumers
+        // would dereference). Reject such pointers up front rather than
+        // truncating the offset.
+        uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        uintptr_t va_base = backend_.va_base_;
+        if (addr < va_base ||
+            addr - va_base >= static_cast<uintptr_t>(VA_RESERVATION_SIZE)) {
+            LOG_WARN("publish: ptr=" << ptr << " outside reserved VA range [0x"
+                     << std::hex << va_base << ", 0x"
+                     << (va_base + VA_RESERVATION_SIZE) << ") — rejecting"
+                     << std::dec);
+            return -1;
+        }
+
+        uint64_t addr_offset = static_cast<uint64_t>(addr - va_base);
 
         uint64_t claimed = addr_offset
             | (static_cast<uint64_t>(rank_) << PUBLISHED_OWNER_SHIFT);
@@ -2248,6 +2340,18 @@ public:
 
         int owner = static_cast<int>(
             (m & PUBLISHED_OWNER_MASK) >> PUBLISHED_OWNER_SHIFT);
+
+        // Honor the V1 contract "publisher exits → consumer lookup returns
+        // not-found (owner_process == -1)": the V2 registry rewrite dropped
+        // owner-liveness checking, so a dead publisher's entry (never lazily
+        // cleared until someone re-publishes the same type_id) would let a
+        // consumer dereference a now-detached/deleted shm address → SIGSEGV.
+        // V1 cleared this via per-rank published_registry_ptrs_ on metadata
+        // detach; V2 has no per-rank ptr, so check the slot's pid directly.
+        if (!backend_.is_rank_alive(owner)) {
+            check_remote_segments();
+            return result;  // owner dead/not-present → not-found (owner_process==-1)
+        }
 
         // Ensure the owner's data segments are attached before the
         // caller dereferences the returned pointer.

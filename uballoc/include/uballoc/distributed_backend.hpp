@@ -1199,6 +1199,36 @@ public:
         return 0;
     }
 
+    // Liveness check for a rank's bootstrap slot, mirroring claim_rank's
+    // dead-slot detection. Used by lookup_by_type to honor the V1 contract
+    // "publisher exits → consumer lookup returns not-found (owner_process==-1)"
+    // which the V2 registry rewrite dropped (entries are never lazily cleared
+    // on owner death). Returns true iff the slot is occupied by a LIVE pid.
+    //   - pid==0: slot free (owner exited and slot not yet reclaimed) → dead.
+    //   - POSIX (is_single_node): kill(pid,0) is reliable.
+    //   - UBSE cross-node: kill returns ESRCH for ALL cross-node procs, so use
+    //     is_rank_dead_cross_node (the metadata-shm stage probe claim_rank uses).
+    bool is_rank_alive(int rank) {
+        if (!bootstrap_block_ || rank < 0 ||
+            rank >= static_cast<int>(MAX_PROCESSES)) return false;
+        int32_t pid = bootstrap_block_->slots[rank].pid.load(std::memory_order_acquire);
+        if (pid == 0) return false;  // slot free
+        if (pid == static_cast<int32_t>(::getpid())) return true;  // self
+        if constexpr (ShmProviderT::is_single_node) {
+            return !(::kill(pid, 0) == -1 && errno == ESRCH);
+        } else {
+            uint32_t slot_node = bootstrap_block_->slots[rank].node_slot_id
+                .load(std::memory_order_acquire);
+            if (slot_node == local_node_slot_id_ || slot_node == 0) {
+                // Same node — kill(pid,0) is reliable.
+                return !(::kill(pid, 0) == -1 && errno == ESRCH);
+            }
+            // Cross-node (UBSE) — kill always returns ESRCH; probe the
+            // metadata shm stage instead, same as claim_rank.
+            return !ShmProviderT::is_rank_dead_cross_node(heap_id_, rank);
+        }
+    }
+
     // NodeDefault means "the creating rank's own node" — the historical
     // behavior, reproduced exactly (provider slot 0 = local).
     static constexpr uint32_t kNodeDefault = UINT32_MAX;
@@ -2163,7 +2193,20 @@ public:
     }
 
     void registry_close(ShmHandle h) {
-        ShmProviderT::shm_close(h);
+        // Close the fd ONLY. Do NOT call the deprecated shm_close(), which
+        // does an unconditional shm_detach_by_name() — that releases the
+        // node-level borrow even while OTHER processes on the same node
+        // still hold an attach to this heap-level registry shm. On UBSE
+        // (multi-proc-per-node) a premature detach lets a subsequent
+        // shm_unlink (test cleanup) delete the shm under a live mapping →
+        // SIGBUS/SIGSEGV. The node borrow is released naturally as local
+        // processes exit (the UBSE daemon defers shm deletion until all
+        // borrows, local and remote, are gone), or via shm_unlink in the
+        // heap teardown path. This mirrors the fd-close half of
+        // detach_with_refcount; the registry is heap-level (not a
+        // per-segment region) so it has no per-segment refcount slot and
+        // the detach is intentionally deferred to process exit / heap unlink.
+        ShmProviderT::shm_close_fd(h);
     }
     // Used by detach_all_regions, error paths in attach/create, and the
     // uffd-attached cleanup. The handle's fd is always closed; the

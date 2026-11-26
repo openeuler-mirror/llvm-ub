@@ -429,7 +429,12 @@ void dt09_9_capacity_boundaries(const std::string& heap_id) {
     std::cout << "  OK (unpublish-by-address scan over " << cap
               << " entries: " << scan_ms << " ms)" << std::endl;
 
-    for (size_t i = 1; i < ids.size(); ++i)
+    // Cleanup: unpublish every id we published. ids[6] was already
+    // unpublished by-address above (exercises the O(capacity) scan), so
+    // skip it here; ids[0] (type_id 0) MUST be included — starting the
+    // loop at i=1 would leave type_id 0 published, leaking the entry
+    // across runs and turning "every published id resolves" stale.
+    for (size_t i = 0; i < ids.size(); ++i)
         if (i != 6) uballoc::unpublish_by_type(ids[i]);
     for (void* p : ptrs) uballoc::free(p);
     ar_alloc().reset();
