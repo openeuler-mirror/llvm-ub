@@ -470,6 +470,23 @@ static bool huge_wait_mk(const std::string& name, int secs = 600) {
     return P::shm_exists(n);
 }
 
+// Explicitly unlink the huge_cross_common sync markers. Marker shm names
+// (ub-<mk>-<suffix>-p0-m) do NOT match heap_shm_is_valid_name()'s heap_id
+// grammar (the <suffix> sits between <mk> and -p0-m), so ar_pre_case_cleanup
+// silently skips them. A leftover -start marker from a prior crashed/killed
+// run would make the peer's huge_wait_mk("-start") return immediately
+// (shm_exists sees the stale marker) → the peer proceeds without P0 ever
+// having initialized → malloc_on returns nullptr every round → the peer
+// prints "0/N verified" and exits 0 (false pass). Unlink each marker by
+// exact name to clear any residue.
+static void huge_cleanup_markers(const std::string& mk) {
+    using P = uballoc::UBShmProvider;
+    for (const char* sfx : {"-start", "-alloc-P0", "-alloc-P1",
+                            "-freed-P0", "-freed-P1"}) {
+        P::shm_unlink(P::shm_name(mk + sfx, 0, 0));
+    }
+}
+
 static void huge_cross_common(bool is_p0) {
     using P = uballoc::UBShmProvider;
     const std::string heap = kUbseHeap;
@@ -479,15 +496,33 @@ static void huge_cross_common(bool is_p0) {
     const uint8_t tag = is_p0 ? 0xB0 : 0x0B;
     const char* role = is_p0 ? "P0" : "P1";
 
+    // P0 reaches this point only after MON-1..8 + ubse_p0_remote_growth (tens
+    // of seconds to minutes). P1 reaches it after just ubse_p1_worker (well
+    // under a second), so P1 arrives here long before P0. P1 therefore runs
+    // huge_cleanup_markers before P0 has even finished its preamble — the
+    // cleanup clears stale residue only, never P0's freshly-created -start
+    // marker (P0 hasn't created it yet). Both sides clean markers: P0 to
+    // cover the case where P1 isn't running (single-node manual test), P1 to
+    // guarantee no stale -start survives to make its own wait_mk return
+    // immediately (false pass).
     if (is_p0) {
+        huge_cleanup_markers(mk);
         ar_pre_case_cleanup(heap);
-        ar_pre_case_cleanup("mon-ack");
+        ar_pre_case_cleanup("mon-ack");  // clear ubse_p0_remote_growth ack marker residue
         ar_set_heap_id(heap);
         ar_parent_init();
         huge_mk(mk + "-start");
     } else {
-        ar_pre_case_cleanup(heap);
-        ar_pre_case_cleanup("mon-ack");
+        // Do NOT ar_pre_case_cleanup(heap): P0 already cleaned the data heap
+        // and has since attached its bootstrap/metadata. Re-cleaning here
+        // would unlink those shms from the namespace while P0 still holds
+        // the mappings; P0's attach_new_processes never re-attaches bootstrap
+        // by name, so P0 would be stranded on the stale bootstrap inode and
+        // never see P1's node_slot_id registration → P0's 600s target-node
+        // probe times out → P0 does 0 allocations yet prints "0/N verified"
+        // (false pass). P0 cleaned the data heap; P1 must not touch it.
+        huge_cleanup_markers(mk);
+        ar_pre_case_cleanup("mon-ack");  // clear ubse_p1_worker ack marker residue
         assert(huge_wait_mk(mk + "-start"));
         ar_set_heap_id(heap);
         ar_parent_init();
