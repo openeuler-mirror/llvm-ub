@@ -582,6 +582,30 @@ static void huge_cross_common(bool is_p0) {
     auto total_s = std::chrono::duration_cast<std::chrono::seconds>(
                        std::chrono::steady_clock::now() - t0).count();
 
+    // PR#28 P1 regression guard (P0 only): mix P0's huge segments across two
+    // nodes (target from the rounds above, local from the alloc below) and
+    // verify a subsequent malloc_on(target) does NOT land on a local-backed
+    // segment. The PR#28 P1 bug (backing_fn(sg) passing a segment index
+    // instead of a flat slot index) queried seg 0 (target) for every seg
+    // 0..63 → false-positive a local segment as target → claim its free
+    // slots → land on local → node_index_of != target. The fix queries the
+    // correct segment → mismatch → skip → grow a new target-backed segment
+    // → land on target. (backing_fn is checked per segment the run spans, so
+    // a single-segment request is enough to expose the bug.) P1's rounds all
+    // target P0's node, so P1 has no mixed-node segments — P0-only guard.
+    if (is_p0) {
+        void* local_p = uballoc::malloc_on(2 * 1024 * 1024, my,
+                                            uballoc::NodeFallback::Fail);
+        assert(local_p && "P1 guard: malloc_on(local) must succeed (P0 live)");
+        assert(uballoc::node_index_of(local_p) == my);
+        void* target_p = uballoc::malloc_on(64 * 1024 * 1024, target,
+                                             uballoc::NodeFallback::Fail);
+        assert(target_p && "P1 guard: malloc_on(target) must succeed (P1 live)");
+        assert(uballoc::node_index_of(target_p) == target);
+        uballoc::free(target_p);
+        uballoc::free(local_p);
+    }
+
     huge_mk(mk + "-alloc-" + role);
     if (is_p0) assert(huge_wait_mk(mk + "-alloc-P1"));
 
