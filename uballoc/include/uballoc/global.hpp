@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstring>
 #include <cstdlib>
+#include <cerrno>
 #include <array>
 #include <type_traits>
 #include <unistd.h>
@@ -74,8 +75,19 @@ private:
     char* data_huge_base_;
     std::array<char*, MAX_PROCESSES> data_huge_base_ptrs_;
 
-    std::array<PublishedRegistry*, MAX_PROCESSES> published_registry_ptrs_;
-    TypeIdMap* type_id_map_;
+    // Million-type-id published registry (million_type_id_registry.md).
+    // Single shared direct-indexed array, split into at most
+    // REGISTRY_MAX_CHUNKS shims (the UBSE daemon caps shm size at
+    // ~160 MB) mapped contiguously in the reserved registry VA.
+    struct RegistryChunk {
+        void* mapping = nullptr;
+        size_t bytes = 0;  // mapped (rounded) size
+        typename BackendT::ShmHandle handle = BackendT::INVALID_HANDLE;
+    };
+    PublishedEntryV2* registry_entries_ = nullptr;
+    uint64_t registry_max_type_id_ = 0;
+    uint32_t registry_chunk_count_ = 0;
+    RegistryChunk registry_chunks_[REGISTRY_MAX_CHUNKS];
 
     std::unique_ptr<ReclaimThread> reclaim_thread_;
     pid_t reclaim_creator_pid_ = 0;
@@ -94,7 +106,8 @@ public:
                         total_processes_(1), rank_(0),
                         num_cores_(MAX_NUM_CORES),
                         data_huge_base_(nullptr),
-                        type_id_map_(nullptr) {
+                        registry_entries_(nullptr),
+                        registry_max_type_id_(0) {
         instance_ = this;
         for (size_t i = 0; i < MAX_PROCESSES; ++i) {
             distributed_shared_ptrs_[i] = nullptr;
@@ -104,7 +117,7 @@ public:
             distributed_owned_arrays_[i] = nullptr;
             help_array_ptrs_[i] = nullptr;
             help_data_ptrs_[i] = nullptr;
-            published_registry_ptrs_[i] = nullptr;
+            // (registry_ptrs_ no longer needed — single shared registry)
             data_huge_base_ptrs_[i] = nullptr;
         }
         cumulative_small_[0] = 0;
@@ -305,17 +318,8 @@ public:
             layout->seg_dir_large_offset = own_offsets.seg_dir_large_offset;
             layout->seg_dir_huge_offset = own_offsets.seg_dir_huge_offset;
 
-            // type_id_map is now in BootstrapBlock, initialized in
-            // bootstrap_join (P0) or available immediately (P1+ attaches
-            // bootstrap). No need to initialize it in metadata.
-            if (rank == 0) {
-                // Initialize type_id_map in bootstrap block
-                auto* tid_map = &backend_.bootstrap_block_->type_id_map;
-                for (int i = 0; i < TypeIdMap::MAX_TYPE_IDS; ++i) {
-                    tid_map->owner_process[i].store(
-                        TypeIdMap::UNOWNED, std::memory_order_relaxed);
-                }
-            }
+            // Published registry is in a dedicated shm, not in per-process
+            // metadata — initialized in init_published_registry().
 
             for (int b = 0; b < 3; ++b) {
                 SegmentDirectory* dir = backend_.segment_directory(rank, b);
@@ -427,18 +431,11 @@ public:
 		//  write_heartbeat().
         backend_.write_heartbeat();
 
-        {
-            auto* reg = published_registry_ptrs_[rank];
-            if (reg) {
-                for (int i = 0; i < PublishedRegistry::MAX_ENTRIES; ++i) {
-                    reg->entries[i].address.store(nullptr, std::memory_order_relaxed);
-                    reg->entries[i].size.store(0, std::memory_order_relaxed);
-                    reg->entries[i].type_id.store(0, std::memory_order_relaxed);
-                    reg->entries[i].active.store(PUBLISHED_INACTIVE, std::memory_order_relaxed);
-                }
-                reg->next_slot.store(0, std::memory_order_relaxed);
-            }
-        }
+        // Published registry: create (P0) or attach (non-P0) the dedicated
+        // registry shm. Must run AFTER wire_up_process (needs bootstrap)
+        // and AFTER init_reclaim_params (P0's capacity is published to the
+        // bootstrap block for late joiners).
+        init_published_registry();
 
         small_slab_ = Slab<Small>();
         large_slab_ = Slab<Large>();
@@ -682,15 +679,8 @@ public:
         help_array_ptrs_[k] = reinterpret_cast<HelpArray*>(
             metadata_base + ksl.allocator_shared_offset + sizeof(typename BackendT::AllocatorShared));
         help_data_ptrs_[k] = k_help_data;
-        published_registry_ptrs_[k] = reinterpret_cast<PublishedRegistry*>(
-            metadata_base + ksl.published_registry_offset);
-
-        // type_id_map is now in the BootstrapBlock, not in per-process
-        // metadata. Set it once from bootstrap_block_ (available to all
-        // processes without attaching P0's metadata).
-        if (k == 0 && !type_id_map_) {
-            type_id_map_ = &backend_.bootstrap_block_->type_id_map;
-        }
+        // (Published registry is in a dedicated shm, not per-process
+        // metadata — see init_published_registry. No per-k setup needed.)
 
         small_shared_ptrs_[k]->set_cross_free(k, &small_shared_ptrs_[k]->free);
         small_shared_ptrs_[k]->rank_ = k;
@@ -772,6 +762,11 @@ public:
         uffd_uninstall(/*is_fork_child=*/false);
         fh_uninstall();
 
+        // Whether THIS reset() should unlink the heap-level registry shm(s).
+        // Set per-backend below, consumed after soft_reset(). See the block
+        // after soft_reset() for the full rationale.
+        bool registry_should_unlink = false;
+
         if constexpr (BackendT::ShmProvider::has_reliable_unreferenced_check) {
             // UBSE: full cleanup (same as destructor, since fork children
             // call _exit which skips destructors). Must run BEFORE
@@ -784,6 +779,9 @@ public:
                     .fetch_sub(1, std::memory_order_acq_rel);
                 am_last_on_node = (prev == 1);
             }
+            // The registry is shared by ALL procs on the node; only the LAST
+            // proc unlinks it (see the unlink block after soft_reset()).
+            registry_should_unlink = am_last_on_node;
 
             backend_.collect_node_shm_names();
             backend_.detach_all_regions();
@@ -825,10 +823,63 @@ public:
             backend_.cleanup_remote_regions();
             backend_.cleanup_own_shms();
             backend_.cleanup_bootstrap_mapping();
+            // P0 created the registry; only P0 unlinks the name. POSIX
+            // shm_unlink only removes the name — the object lives until the
+            // last fd closes, so an early-exiting P0 unlinking is safe:
+            // peers with open fds keep using it, and a new P0's
+            // shm_open-by-name (O_CREAT|O_EXCL) creates a fresh one. Guarding
+            // by rank_==0 (not "all procs exited") avoids a non-P0 proc
+            // unlinking the name mid-use (test_multi_proc_per_node: P1/P2/P3
+            // exit, then a new rank 1 re-inits and must shm_open the existing
+            // registry by name).
+            registry_should_unlink = (rank_ == 0);
+        }
+
+        // Capture registry shm names BEFORE soft_reset() (which clears
+        // heap_id_ and munmaps + close_fd's the registry chunks via
+        // cleanup_published_registry). The registry is heap-level
+        // (ub-<heap>-registry, no per-rank suffix), so it is NOT covered by
+        // unlink_node_shms (UBSE) / cleanup_own_shms (POSIX), and P2#4's
+        // registry_close→shm_close_fd removed the shm_detach_by_name that
+        // previously let the UBSE daemon auto-clean the registry. Without an
+        // explicit shm_unlink here the registry shm leaks across runs (ub-
+        // <heap>-registry residue in ubsectl after run_examples.sh).
+        //
+        // Guard with registry_should_unlink (set per-backend above): the
+        // registry is shared by ALL procs on the node, so an early-exiting
+        // proc unlinking it would break a later proc's shm_open-by-name
+        // attach (test_multi_proc_per_node: P1/P2/P3 exit, then a new rank 1
+        // re-inits and attaches the registry → "rank 1 attach chunk 0
+        // failed"). UBSE: only the LAST proc on the node unlinks (for UBSE
+        // shm_unlink detaches the node borrow + retries delete; the daemon
+        // defers the actual delete until every node's borrows are gone, so
+        // cross-node peers are unaffected). POSIX: only P0 (registry creator)
+        // unlinks the name (shm_unlink just removes the name; the object
+        // lives until the last fd closes).
+        //
+        // Unlink AFTER soft_reset() so the registry is munmap'd + fd-closed
+        // first — UBSE shm_unlink's shm_detach_by_name returns 1005 if an
+        // active mmap/fd remains (same constraint as the bootstrap shm at
+        // line ~2972). registry_should_unlink is a local captured before
+        // soft_reset (which clears bootstrap_block_), so it stays valid
+        // here. Only reset() (teardown) unlinks; fork-child soft_reset
+        // (init() line ~157) and standalone soft_reset() (line ~2627) skip
+        // it, so a fork child does NOT unlink the parent's still-live
+        // registry.
+        std::vector<std::string> registry_names_to_unlink;
+        if (registry_should_unlink) {
+            for (uint32_t c = 0; c < registry_chunk_count_; ++c) {
+                registry_names_to_unlink.push_back(
+                    backend_.registry_shm_name(c));
+            }
         }
 
         backend_.release_reservation();
         soft_reset();
+
+        for (const auto& name : registry_names_to_unlink) {
+            backend_.registry_unlink(name);
+        }
     }
 
     // Stop HeartbeatThread
@@ -876,6 +927,49 @@ public:
         // the thread and returns early. If the parent did NOT call
         // soft_reset() (unexpected), join() throws (thread doesn't
         // exist in child) and the catch-clause falls back to detach().
+        //
+        // On UBSE, the constructor(102)'s bootstrap mmap (g_uffd_ctor_bs_mmap)
+        // lands at the SAME address as backend_.bootstrap_ptr_ (device-backed
+        // mmap returns a fixed address for the same shm). uffd_uninstall()
+        // munmaps g_uffd_ctor_bs_mmap — if that runs BEFORE
+        // cleanup_bootstrap_mapping() (which reads bootstrap_block_), the
+        // read-after-munmap SIGSEGV's (0xffffXXXX0178 race seen in test_growth
+        // fork children: child inherits ctor_bs==bootstrap_ptr_, uffd_uninstall
+        // munmaps it, cleanup_bootstrap_mapping then dereferences the freed
+        // bootstrap_block_). Null g_uffd_ctor_bs_mmap HERE so uffd_uninstall
+        // skips its munmap; cleanup_bootstrap_mapping() below owns the single
+        // munmap via unmap_bootstrap_mapping(). uffd_uninstall still joins the
+        // handler thread + closes the uffd fd (the parts that matter here).
+        {
+            void* prev = g_uffd_ctor_bs_mmap.exchange(nullptr, std::memory_order_acq_rel);
+            // On POSIX (is_single_node), the constructor(102)'s read-only
+            // bootstrap mmap is a SEPARATE mapping from backend_.bootstrap_ptr_
+            // (both use ::mmap(nullptr,...), so the kernel assigns different
+            // addresses). The backend's RW mmap is the one
+            // cleanup_bootstrap_mapping → unmap_bootstrap_mapping munmaps.
+            // Nulling g_uffd_ctor_bs_mmap above makes uffd_uninstall() skip its
+            // ctor_bs munmap (uffd_handler.hpp ctor_bs block) → the separate
+            // ctor_bs mapping would leak every soft_reset. Munmap it here.
+            //
+            // On UBSE, ctor_bs aliases backend_.bootstrap_ptr_ (device-backed
+            // mmap returns a fixed address for the same shm); munmap-ing it
+            // HERE (before cleanup_bootstrap_mapping reads bootstrap_block_)
+            // reproduces the test_growth fork-child SIGSEGV (read-after-munmap
+            // of bootstrap_block_). Leave it null so uffd_uninstall skips, and
+            // cleanup_bootstrap_mapping owns the single aliased munmap.
+            //
+            // The `prev != backend_.bootstrap_ptr_` guard captures the real
+            // safety condition ("only munmap if it's NOT the bootstrap_block_
+            // mapping") generically: always true on POSIX (separate mmaps),
+            // always false on UBSE (aliased) — so the is_single_node short-
+            // circuit is redundant but documents intent and lets the compiler
+            // dead-code-eliminate the branch on UBSE.
+            if (prev &&
+                BackendT::ShmProvider::is_single_node &&
+                prev != backend_.bootstrap_ptr_) {
+                ::munmap(prev, sizeof(BootstrapBlock));
+            }
+        }
         uffd_uninstall(/*is_fork_child=*/false);
         fh_uninstall();
 
@@ -903,6 +997,53 @@ public:
 
         backend_.rank_ = -1;
         backend_.total_processes_ = 0;
+        // munmap + (UBSE) shm_detach_by_name the bootstrap shm. soft_reset
+        // previously only nulled the pointers WITHOUT munmap, leaving an
+        // active mmap on the bootstrap shm. On re-init, bootstrap_join's
+        // shm_try_create then hit the still-live shm (UBSE daemon returns
+        // EXISTED), causing this process to attach the STALE bootstrap as
+        // rank>0 instead of creating a fresh one as P0. Combined with
+        // cleanup_published_registry() below (which munmaps the registry),
+        // the registry shm was gone but bootstrap still carried
+        // registry_ready=1 → "rank 1 attach chunk 0 failed".
+        //
+        // cleanup_bootstrap_mapping wraps release_bootstrap_borrow +
+        // unmap_bootstrap_mapping: it decrements bootstrap_refcount and
+        // only calls shm_detach_by_name when this is the last process on
+        // the node (bs_prev==1), so other live processes on the same
+        // node are unaffected. MUST run before heap_id_.clear() (the
+        // detach_name is derived from heap_id_).
+        //
+        // FORK CHILD: skip cleanup_bootstrap_mapping. A fork child
+        // inherits the parent's bootstrap mmap pointer, but UBSE
+        // device-backed mmap is NOT accessible in the child (the device
+        // fd is not inherited; accessing the inherited mapping faults
+        // → 0xffffXXXX0178 SIGSEGV in release_bootstrap_borrow's
+        // bootstrap_refcount fetch_sub). The child's soft_reset() +
+        // init() creates a FRESH bootstrap as P0, so it does not need to
+        // detach the parent's bootstrap. init_pid_ distinguishes the
+        // original init process (needs detach) from a fork child (skip).
+        //
+        // NOTE: we do NOT call clear_bootstrap_slot() here. That clears
+        // our PID from the slot table, signaling "this rank is dead" to
+        // peers — appropriate for reset()/finalize() but NOT for the
+        // soft_reset() re-init path, where the process will re-claim the
+        // same slot. ar_pre_case_cleanup's shm_unlink already marks the
+        // bootstrap for deletion; if no other process holds it, the
+        // daemon frees it after our detach, and the next init() creates
+        // a fresh one as P0.
+        bool is_fork_child = (init_pid_ != 0 && ::getpid() != init_pid_);
+        if (!is_fork_child) {
+            backend_.cleanup_bootstrap_mapping();
+        } else {
+            // Fork child: the inherited bootstrap mmap is inaccessible
+            // (UBSE device fd not inherited). Just null the pointers so
+            // init() creates a fresh bootstrap without dereferencing the
+            // stale one.
+            backend_.bootstrap_ptr_ = nullptr;
+            backend_.bootstrap_block_ = nullptr;
+            backend_.bootstrap_handle_ = BackendT::INVALID_HANDLE;
+        }
         backend_.heap_id_.clear();
         backend_.va_base_ = 0;
         backend_.va_reserved_ = false;
@@ -928,7 +1069,7 @@ public:
         initialized_ = false;
         total_processes_ = 1;
         rank_ = 0;
-        type_id_map_ = nullptr;
+        cleanup_published_registry();
         for (size_t i = 0; i < MAX_PROCESSES; ++i) {
             distributed_shared_ptrs_[i] = nullptr;
             small_shared_ptrs_[i] = nullptr;
@@ -937,7 +1078,7 @@ public:
             distributed_owned_arrays_[i] = nullptr;
             help_array_ptrs_[i] = nullptr;
             help_data_ptrs_[i] = nullptr;
-            published_registry_ptrs_[i] = nullptr;
+            // (registry_ptrs_ no longer needed — single shared registry)
             data_huge_base_ptrs_[i] = nullptr;
         }
         cumulative_small_[0] = cumulative_small_[1] = 0;
@@ -1658,11 +1799,15 @@ public:
 
         for (int k = 0; k < total_processes_; ++k) {
             if (k == rank_) continue;
-            // If attach_new_processes released Pk's metadata (slot cleared),
-            // clear dangling shared pointers so future check_remote_segments
-            // calls will re-wire Pk if it rejoins (new process reclaims slot).
-            // Also clear published_registry_ptrs_ to prevent lookup_by_type
-            // from dereferencing a dangling pointer (causes SIGSEGV).
+            // If attach_new_processes released Pk's metadata (slot cleared by
+            // a normal/abnormal exit of Pk, or claim_rank reclaimed the slot),
+            // the per-rank shared pointers (small/large/huge/help) still point
+            // at the now-munmapped metadata. Clear them so the
+            // `if (small_shared_ptrs_[k] != nullptr) continue` fast path below
+            // does not skip Pk forever, and wire_up_process(k) re-runs when a
+            // new process reclaims slot k. (The published registry is now a
+            // heap-level shared region, not a per-rank pointer, so it is not
+            // touched here — it is torn down by cleanup_published_registry.)
             if (small_shared_ptrs_[k] != nullptr &&
                 backend_.metadata_address(k) == nullptr) {
                 small_shared_ptrs_[k] = nullptr;
@@ -1670,7 +1815,6 @@ public:
                 huge_shared_ptrs_[k] = nullptr;
                 help_array_ptrs_[k] = nullptr;
                 help_data_ptrs_[k] = nullptr;
-                published_registry_ptrs_[k] = nullptr;
             }
             if (small_shared_ptrs_[k] != nullptr) continue;
             if (backend_.metadata_address(k) == nullptr) continue;
@@ -1878,35 +2022,326 @@ public:
         return reinterpret_cast<void*>(aligned);
     }
 
+    // ------------------------------------------------------------------
+    // Million-type-id published registry (million_type_id_registry.md).
+    // ------------------------------------------------------------------
+
+    void init_published_registry() {
+        if (!backend_.bootstrap_block_) return;
+
+        if (rank_ == 0) {
+            const char* env = std::getenv("UBALLOC_MAX_TYPE_ID");
+            uint64_t cap = DEFAULT_MAX_TYPE_ID;
+            if (env) {
+                // strtoul (not atol): UBALLOC_MAX_TYPE_ID is a non-negative
+                // entry count. Using unsigned avoids the -Wsign-compare when
+                // checking against the capacity ceiling, and strtoul reports
+                // parse errors via errno (atol silently returns 0 on garbage).
+                errno = 0;
+                char* end = nullptr;
+                unsigned long v = std::strtoul(env, &end, 10);
+                // The real ceiling is the VA-reserved capacity
+                // (REGISTRY_MAX_CHUNKS * REGISTRY_CHUNK_ENTRIES), NOT
+                // uint32_t's range: a value above the VA ceiling passes a
+                // 0xFFFFFFFF check but then registry_chunk_count_ exceeds
+                // REGISTRY_MAX_CHUNKS → init returns with registry_entries_
+                // null → every publish/lookup silently fails cluster-wide
+                // with only a single error log. Clamp at the real ceiling
+                // and fall back to the default on overflow instead.
+                constexpr uint64_t kMaxCap =
+                    static_cast<uint64_t>(REGISTRY_MAX_CHUNKS) *
+                    static_cast<uint64_t>(REGISTRY_CHUNK_ENTRIES);
+                if (end != env && *end == '\0' && v > 0 &&
+                    static_cast<uint64_t>(v) <= kMaxCap) {
+                    cap = static_cast<uint64_t>(v);
+                } else if (end != env && *end == '\0' && v > kMaxCap) {
+                    LOG_WARN("UBALLOC_MAX_TYPE_ID=" << v
+                             << " exceeds VA reservation ceiling " << kMaxCap
+                             << " (REGISTRY_MAX_CHUNKS * REGISTRY_CHUNK_ENTRIES)"
+                             << ", falling back to default " << DEFAULT_MAX_TYPE_ID);
+                } else {
+                    LOG_WARN("UBALLOC_MAX_TYPE_ID invalid, using default");
+                }
+            }
+            backend_.bootstrap_block_->registry_max_type_id.store(
+                cap, std::memory_order_release);
+        }
+
+        uint64_t cap = 0;
+        for (int i = 0; i < 30000; ++i) {
+            cap = backend_.bootstrap_block_->registry_max_type_id.load(
+                std::memory_order_acquire);
+            if (cap > 0) break;
+            ::usleep(1000);
+        }
+        if (cap == 0) {
+            LOG_ERROR("init_published_registry: P0 did not publish capacity");
+            return;
+        }
+        registry_max_type_id_ = cap;
+
+        // Split into chunks: the daemon caps shm size at ~160 MB
+        // (UBS_ENGINE_ERR_OUT_OF_RANGE above that), so a 10M-entry
+        // registry (160 MB) needs 2 x 128 MiB chunks. Chunks are mapped
+        // contiguously at REGISTRY_OFFSET so the flat direct-index
+        // arithmetic in publish/lookup is unchanged.
+        const size_t entry_bytes =
+            static_cast<size_t>(cap) * sizeof(PublishedEntryV2);
+        registry_chunk_count_ = static_cast<uint32_t>(
+            (entry_bytes + REGISTRY_CHUNK_BYTES - 1) / REGISTRY_CHUNK_BYTES);
+        if (registry_chunk_count_ == 0) registry_chunk_count_ = 1;
+        if (registry_chunk_count_ > REGISTRY_MAX_CHUNKS) {
+            LOG_ERROR("init_published_registry: capacity " << cap
+                      << " exceeds VA reservation (max chunks "
+                      << REGISTRY_MAX_CHUNKS << ")");
+            registry_chunk_count_ = 0;
+            return;
+        }
+        uintptr_t registry_va = backend_.va_base_ + REGISTRY_OFFSET;
+
+        if (rank_ == 0) {
+            for (uint32_t c = 0; c < registry_chunk_count_; ++c) {
+                size_t chunk_bytes = std::min(
+                    REGISTRY_CHUNK_BYTES,
+                    entry_bytes - static_cast<size_t>(c) * REGISTRY_CHUNK_BYTES);
+                // Round to 2 MiB (the UBSE shm granularity; POSIX is
+                // unaffected — the file is simply created this size) and clamp
+                // to the provider minimum (UBSE rejects creates below 4 MB);
+                // mapping more than needed is harmless — the flat index
+                // arithmetic only touches the first chunk_bytes of a chunk.
+                size_t eff = std::max(
+                    static_cast<size_t>((chunk_bytes + 0x1FFFFFULL) & ~0x1FFFFFULL),
+                    static_cast<size_t>(BackendT::ShmProvider::min_shm_size));
+                std::string name = backend_.registry_shm_name(c);
+                auto res = backend_.shm_try_create_registry(name, eff);
+                if (is_err(res)) {
+                    auto err = unwrap_err(res);
+                    if (err.kind == ErrorKind::ShmExists) {
+                        // Existing registry shm: almost always a stale leftover
+                        // from a crashed/killed prior run whose bootstrap slot 0
+                        // this P0 just reclaimed. Attach AND zero it — stale
+                        // entries (dead owners' publishes) would otherwise make
+                        // this P0's publish() CAS(expected=0) fail on every
+                        // type_id a dead process once owned, surfacing as
+                        // std::bad_alloc from shm_new (this broke
+                        // stl_full_shm_example after a crashed prior run).
+                        //
+                        // The review's P2#3 concern — zeroing wipes LIVE peers'
+                        // publishes in the "rank 0 reclaimed while peers still
+                        // publish" recovery scenario — is real but rare, and
+                        // not reliably distinguishable from a stale leftover
+                        // cross-node: a SIGKILLed cross-node peer's metadata shm
+                        // persists, so is_rank_alive false-positives it as
+                        // alive, and we'd skip zeroing and still hit the CAS
+                        // failure. The correct fix for that recovery case is
+                        // "peers re-publish on detecting rank-0 reclaim" (a
+                        // future enhancement); until then we zero
+                        // unconditionally, matching the pre-rewrite behavior
+                        // (which is what made stl_full_shm_example pass).
+                        LOG_WARN("init_published_registry: existing shm, "
+                                 "attaching and zeroing stale registry");
+                        res = backend_.shm_attach_registry(name);
+                    }
+                    if (is_err(res)) {
+                        LOG_ERROR("init_published_registry: chunk " << c
+                                  << " create/attach failed");
+                        cleanup_published_registry();
+                        return;
+                    }
+                }
+                auto& ch = registry_chunks_[c];
+                ch.handle = unwrap(res);
+                ch.bytes = eff;
+                void* mapped = ::mmap(
+                    reinterpret_cast<void*>(
+                        registry_va + static_cast<uintptr_t>(c) * REGISTRY_CHUNK_BYTES),
+                    eff, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED,  // over our own PROT_NONE reservation
+                    backend_.registry_handle_fd(ch.handle), 0);
+                if (mapped == MAP_FAILED) {
+                    LOG_ERROR("init_published_registry: mmap chunk " << c
+                              << " failed errno=" << errno);
+                    backend_.registry_close(ch.handle);
+                    ch.handle = BackendT::INVALID_HANDLE;
+                    ch.bytes = 0;
+                    cleanup_published_registry();
+                    return;
+                }
+                ch.mapping = mapped;
+                // Zero the chunk. On a fresh exclusive create this is cheap
+                // insurance (the shm is already zero by allocation). On an
+                // existing-shm attach this clears stale entries from a crashed
+                // prior run (see the ShmExists comment above).
+                std::memset(mapped, 0, eff);
+            }
+            registry_entries_ = reinterpret_cast<PublishedEntryV2*>(
+                registry_chunks_[0].mapping);
+            backend_.bootstrap_block_->registry_ready.store(
+                1, std::memory_order_release);
+            LOG_INFO("init_published_registry: P0 created, capacity=" << cap
+                     << " chunks=" << registry_chunk_count_);
+        } else {
+            for (int i = 0; i < 30000; ++i) {
+                if (backend_.bootstrap_block_->registry_ready.load(
+                        std::memory_order_acquire) == 1) break;
+                ::usleep(1000);
+            }
+            if (backend_.bootstrap_block_->registry_ready.load(
+                    std::memory_order_acquire) != 1) {
+                LOG_ERROR("init_published_registry: P0 registry not ready");
+                return;
+            }
+
+            for (uint32_t c = 0; c < registry_chunk_count_; ++c) {
+                size_t chunk_bytes = std::min(
+                    REGISTRY_CHUNK_BYTES,
+                    entry_bytes - static_cast<size_t>(c) * REGISTRY_CHUNK_BYTES);
+                size_t eff = std::max(
+                    static_cast<size_t>((chunk_bytes + 0x1FFFFFULL) & ~0x1FFFFFULL),
+                    static_cast<size_t>(BackendT::ShmProvider::min_shm_size));
+                std::string name = backend_.registry_shm_name(c);
+                auto res = backend_.shm_attach_registry(name);
+                if (is_err(res)) {
+                    LOG_ERROR("init_published_registry: rank " << rank_
+                              << " attach chunk " << c << " failed");
+                    cleanup_published_registry();
+                    return;
+                }
+                auto& ch = registry_chunks_[c];
+                ch.handle = unwrap(res);
+                ch.bytes = eff;
+                void* mapped = ::mmap(
+                    reinterpret_cast<void*>(
+                        registry_va + static_cast<uintptr_t>(c) * REGISTRY_CHUNK_BYTES),
+                    eff, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED,
+                    backend_.registry_handle_fd(ch.handle), 0);
+                if (mapped == MAP_FAILED) {
+                    LOG_ERROR("init_published_registry: mmap chunk " << c
+                              << " failed errno=" << errno);
+                    backend_.registry_close(ch.handle);
+                    ch.handle = BackendT::INVALID_HANDLE;
+                    ch.bytes = 0;
+                    cleanup_published_registry();
+                    return;
+                }
+                ch.mapping = mapped;
+            }
+            registry_entries_ = reinterpret_cast<PublishedEntryV2*>(
+                registry_chunks_[0].mapping);
+            LOG_INFO("init_published_registry: rank " << rank_
+                     << " attached " << registry_chunk_count_ << " chunk(s)");
+        }
+    }
+
+    void cleanup_published_registry() {
+        for (uint32_t c = 0; c < REGISTRY_MAX_CHUNKS; ++c) {
+            auto& ch = registry_chunks_[c];
+            if (ch.mapping) {
+                ::munmap(ch.mapping, ch.bytes);
+                ch.mapping = nullptr;
+            }
+            if (ch.handle != BackendT::INVALID_HANDLE) {
+                backend_.registry_close(ch.handle);
+                ch.handle = BackendT::INVALID_HANDLE;
+            }
+            ch.bytes = 0;
+        }
+        registry_entries_ = nullptr;
+        registry_max_type_id_ = 0;
+        registry_chunk_count_ = 0;
+    }
+
     int publish(void* ptr, size_t size, uint32_t type_id) {
         init();
         if (!initialized_ || total_processes_ <= 1) return -1;
+        if (!registry_entries_ || type_id >= registry_max_type_id_) return -1;
 
-        auto* reg = published_registry_ptrs_[rank_];
-        if (!reg) return -1;
-
-        uint32_t slot = reg->next_slot.fetch_add(1, std::memory_order_relaxed);
-        if (slot >= PublishedRegistry::MAX_ENTRIES) {
-            reg->next_slot.store(PublishedRegistry::MAX_ENTRIES, std::memory_order_relaxed);
+        // The meta word packs the address as a 60-bit offset from va_base
+        // (PUBLISHED_ADDR_MASK = (1<<60)-1) plus a 3-bit owner and the active
+        // bit. A pointer outside the reserved VA range [va_base, va_base +
+        // VA_RESERVATION_SIZE) would produce an offset whose high bits overlap
+        // the owner/active fields, silently corrupting them (a dead owner's
+        // entry could read as a live different owner, defeating the
+        // is_rank_alive check in lookup_by_type).
+        //
+        // For real DATA pointers (size > 0) we fail fast: reject the publish.
+        // For size == 0 the publish is a sentinel/signal whose address is never
+        // dereferenced (e.g. stl_full_shm_example's TYPE_P1_DONE signal,
+        // historically `publish((void*)1, 0, ...)`): mask the offset to 60
+        // bits so the owner/active fields stay clean (the stored address is
+        // garbage but nothing dereferences it), and allow it. Always masking
+        // is a no-op for in-VA pointers (the offset already fits in 60 bits).
+        uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        uintptr_t va_base = backend_.va_base_;
+        bool in_va = (addr >= va_base &&
+                      addr - va_base <
+                          static_cast<uintptr_t>(VA_RESERVATION_SIZE));
+        if (!in_va && size > 0) {
+            LOG_WARN("publish: ptr=0x" << std::hex << addr
+                     << " outside reserved VA range [0x" << va_base << ", 0x"
+                     << (va_base + VA_RESERVATION_SIZE)
+                     << "), size=" << size << " > 0 — rejecting (bad data "
+                     << "pointer)" << std::dec);
             return -1;
         }
+        uint64_t addr_offset =
+            static_cast<uint64_t>(addr - va_base) & PUBLISHED_ADDR_MASK;
 
-        if (type_id_map_ && type_id < TypeIdMap::MAX_TYPE_IDS) {
-            int32_t expected = TypeIdMap::UNOWNED;
-            if (!type_id_map_->owner_process[type_id].compare_exchange_strong(
-                    expected, static_cast<int32_t>(rank_),
-                    std::memory_order_acq_rel, std::memory_order_acquire)) {
-                reg->next_slot.fetch_sub(1, std::memory_order_relaxed);
-                return -1;
-            }
+        uint64_t claimed = addr_offset
+            | (static_cast<uint64_t>(rank_) << PUBLISHED_OWNER_SHIFT);
+        uint64_t expected = 0;
+        if (!registry_entries_[type_id].meta.compare_exchange_strong(
+                expected, claimed,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return publish_conflict_cleanup(ptr, size, type_id, expected);
         }
 
-        reg->entries[slot].address.store(ptr, std::memory_order_relaxed);
-        reg->entries[slot].size.store(size, std::memory_order_relaxed);
-        reg->entries[slot].type_id.store(type_id, std::memory_order_relaxed);
-        reg->entries[slot].active.exchange(PUBLISHED_ACTIVE, std::memory_order_acq_rel);
+        registry_entries_[type_id].size.store(size, std::memory_order_relaxed);
+        registry_entries_[type_id].meta.store(
+            claimed | PUBLISHED_ACTIVE_BIT, std::memory_order_release);
 
-        return static_cast<int>(slot);
+        return static_cast<int>(type_id);
+    }
+
+    int publish_conflict_cleanup(void* ptr, size_t size,
+                                 uint32_t type_id, uint64_t stale_meta) {
+        int owner = static_cast<int>(
+            (stale_meta & PUBLISHED_OWNER_MASK) >> PUBLISHED_OWNER_SHIFT);
+        if (owner == rank_) return -1;
+
+        if (backend_.bootstrap_block_ && owner >= 0 &&
+            owner < static_cast<int>(MAX_PROCESSES)) {
+            int32_t pid = backend_.bootstrap_block_->slots[owner].pid.load(
+                std::memory_order_acquire);
+            if (pid != 0 && ::kill(pid, 0) == -1 && errno == ESRCH) {
+                uint64_t expected = stale_meta;
+                if (registry_entries_[type_id].meta.compare_exchange_strong(
+                        expected, 0,
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    LOG_INFO("publish: reclaimed type_id " << type_id
+                             << " from dead rank " << owner);
+                    return publish(ptr, size, type_id);
+                }
+            }
+        }
+        return -1;
+    }
+
+    bool unpublish_by_type(uint32_t type_id) {
+        if (!initialized_ || !registry_entries_) return false;
+        if (type_id >= registry_max_type_id_) return false;
+
+        uint64_t m = registry_entries_[type_id].meta.load(
+            std::memory_order_acquire);
+        if (!(m & PUBLISHED_ACTIVE_BIT)) return false;
+
+        int owner = static_cast<int>(
+            (m & PUBLISHED_OWNER_MASK) >> PUBLISHED_OWNER_SHIFT);
+        if (owner != rank_) return false;
+
+        registry_entries_[type_id].meta.store(0, std::memory_order_release);
+        return true;
     }
 
     bool unpublish(void* ptr) {
@@ -1914,24 +2349,21 @@ public:
     }
 
     bool unpublish(void* ptr, int owner_pid) {
-        if (!initialized_ || total_processes_ <= 1) return false;
-        if (owner_pid < 0 || owner_pid >= total_processes_) return false;
+        if (!ptr || !initialized_ || !registry_entries_) return false;
 
-        auto* reg = published_registry_ptrs_[owner_pid];
-        if (!reg) return false;
+        for (uint32_t id = 0; id < registry_max_type_id_; ++id) {
+            uint64_t m = registry_entries_[id].meta.load(
+                std::memory_order_acquire);
+            if (!(m & PUBLISHED_ACTIVE_BIT)) continue;
 
-        uint32_t limit = reg->next_slot.load(std::memory_order_acquire);
-        for (uint32_t i = 0; i < limit && i < PublishedRegistry::MAX_ENTRIES; ++i) {
-            if (reg->entries[i].address.load(std::memory_order_relaxed) == ptr &&
-                reg->entries[i].active.load(std::memory_order_acquire) == PUBLISHED_ACTIVE) {
-                uint32_t type_id = reg->entries[i].type_id.load(std::memory_order_relaxed);
-                if (type_id_map_ && type_id < TypeIdMap::MAX_TYPE_IDS) {
-                    int32_t expected = static_cast<int32_t>(owner_pid);
-                    type_id_map_->owner_process[type_id].compare_exchange_strong(
-                        expected, TypeIdMap::UNOWNED,
-                        std::memory_order_acq_rel, std::memory_order_acquire);
-                }
-                reg->entries[i].active.exchange(PUBLISHED_INACTIVE, std::memory_order_acq_rel);
+            int owner = static_cast<int>(
+                (m & PUBLISHED_OWNER_MASK) >> PUBLISHED_OWNER_SHIFT);
+            if (owner != owner_pid) continue;
+
+            void* addr = reinterpret_cast<void*>(
+                backend_.va_base_ + (m & PUBLISHED_ADDR_MASK));
+            if (addr == ptr) {
+                registry_entries_[id].meta.store(0, std::memory_order_release);
                 return true;
             }
         }
@@ -1941,22 +2373,23 @@ public:
     PublishedInfo lookup_by_address(void* ptr) {
         init();
         PublishedInfo result;
-        if (!initialized_ || total_processes_ <= 1) return result;
+        if (!ptr || !initialized_ || !registry_entries_) return result;
 
-        for (int k = 0; k < total_processes_; ++k) {
-            auto* reg = published_registry_ptrs_[k];
-            if (!reg) continue;
+        for (uint32_t id = 0; id < registry_max_type_id_; ++id) {
+            uint64_t m = registry_entries_[id].meta.load(
+                std::memory_order_acquire);
+            if (!(m & PUBLISHED_ACTIVE_BIT)) continue;
 
-            uint32_t limit = reg->next_slot.load(std::memory_order_acquire);
-            for (uint32_t i = 0; i < limit && i < PublishedRegistry::MAX_ENTRIES; ++i) {
-                if (reg->entries[i].address.load(std::memory_order_relaxed) == ptr &&
-                    reg->entries[i].active.load(std::memory_order_acquire) == PUBLISHED_ACTIVE) {
-                    result.address = reg->entries[i].address.load(std::memory_order_relaxed);
-                    result.size = reg->entries[i].size.load(std::memory_order_relaxed);
-                    result.type_id = reg->entries[i].type_id.load(std::memory_order_relaxed);
-                    result.owner_process = k;
-                    return result;
-                }
+            void* addr = reinterpret_cast<void*>(
+                backend_.va_base_ + (m & PUBLISHED_ADDR_MASK));
+            if (addr == ptr) {
+                result.address = addr;
+                result.size = registry_entries_[id].size.load(
+                    std::memory_order_relaxed);
+                result.type_id = id;
+                result.owner_process = static_cast<int>(
+                    (m & PUBLISHED_OWNER_MASK) >> PUBLISHED_OWNER_SHIFT);
+                return result;
             }
         }
         return result;
@@ -1965,53 +2398,51 @@ public:
     PublishedInfo lookup_by_type(uint32_t type_id) {
         init();
         PublishedInfo result;
-        if (!initialized_ || total_processes_ <= 1) {
-            LOG_TRACE("lookup_by_type(" << type_id << "): not initialized");
-            return result;
-        }
-        if (!type_id_map_ || type_id >= TypeIdMap::MAX_TYPE_IDS) {
-            LOG_TRACE("lookup_by_type(" << type_id << "): type_id_map_=" << type_id_map_ << " type_id=" << type_id);
-            return result;
-        }
+        if (!initialized_ || !registry_entries_) return result;
+        if (type_id >= registry_max_type_id_) return result;
 
-        int32_t owner = type_id_map_->owner_process[type_id].load(std::memory_order_acquire);
-        if (owner == TypeIdMap::UNOWNED) {
+        uint64_t m = registry_entries_[type_id].meta.load(
+            std::memory_order_acquire);
+        if (!(m & PUBLISHED_ACTIVE_BIT)) {
+            // Inactive type: still call check_remote_segments() so that a
+            // process blocked in lookup_by_type_blocking() periodically
+            // releases imports on lender segments the lender has already
+            // detached (ready=0 in the segment directory). Without this,
+            // the lender's shm_delete returns 1024 (ATTACH_USING) because
+            // this node's import_desc_cnt stays > 0, deadlocking the
+            // lender's reclaim/purge loop. AR-19 called check_remote_segments()
+            // on the UNOWNED path; the V2 registry rewrite dropped it.
             check_remote_segments();
-            owner = type_id_map_->owner_process[type_id].load(std::memory_order_acquire);
-            if (owner == TypeIdMap::UNOWNED) {
-                LOG_TRACE("lookup_by_type(" << type_id << "): UNOWNED");
-                return result;
-            }
-        }
-
-        int k = static_cast<int>(owner);
-        if (k < 0 || k >= total_processes_) {
-            LOG_TRACE("lookup_by_type(" << type_id << "): invalid owner k=" << k);
             return result;
         }
 
-        if (k != rank_) {
+        int owner = static_cast<int>(
+            (m & PUBLISHED_OWNER_MASK) >> PUBLISHED_OWNER_SHIFT);
+
+        // Honor the V1 contract "publisher exits → consumer lookup returns
+        // not-found (owner_process == -1)": the V2 registry rewrite dropped
+        // owner-liveness checking, so a dead publisher's entry (never lazily
+        // cleared until someone re-publishes the same type_id) would let a
+        // consumer dereference a now-detached/deleted shm address → SIGSEGV.
+        // V1 cleared this via per-rank published_registry_ptrs_ on metadata
+        // detach; V2 has no per-rank ptr, so check the slot's pid directly.
+        if (!backend_.is_rank_alive(owner)) {
+            check_remote_segments();
+            return result;  // owner dead/not-present → not-found (owner_process==-1)
+        }
+
+        // Ensure the owner's data segments are attached before the
+        // caller dereferences the returned pointer.
+        if (owner != rank_) {
             check_remote_segments();
         }
 
-        auto* reg = published_registry_ptrs_[k];
-        if (!reg) {
-            LOG_TRACE("lookup_by_type(" << type_id << "): registry null for k=" << k);
-            return result;
-        }
-
-        uint32_t limit = reg->next_slot.load(std::memory_order_acquire);
-        LOG_TRACE("lookup_by_type(" << type_id << "): owner=" << owner << " next_slot=" << limit);
-        for (uint32_t i = 0; i < limit && i < PublishedRegistry::MAX_ENTRIES; ++i) {
-            if (reg->entries[i].type_id.load(std::memory_order_relaxed) == type_id &&
-                reg->entries[i].active.load(std::memory_order_acquire) == PUBLISHED_ACTIVE) {
-                result.address = reg->entries[i].address.load(std::memory_order_relaxed);
-                result.size = reg->entries[i].size.load(std::memory_order_relaxed);
-                result.type_id = reg->entries[i].type_id.load(std::memory_order_relaxed);
-                result.owner_process = k;
-                return result;
-            }
-        }
+        result.address = reinterpret_cast<void*>(
+            backend_.va_base_ + (m & PUBLISHED_ADDR_MASK));
+        result.size = registry_entries_[type_id].size.load(
+            std::memory_order_relaxed);
+        result.type_id = type_id;
+        result.owner_process = owner;
         return result;
     }
 
@@ -2058,7 +2489,6 @@ public:
         distributed_owned_arrays_[dead_pid] = nullptr;
         help_array_ptrs_[dead_pid] = nullptr;
         help_data_ptrs_[dead_pid] = nullptr;
-        published_registry_ptrs_[dead_pid] = nullptr;
     }
 
     // Clear slab metadata for a dead process. Called via unlink_process_fn
@@ -2225,6 +2655,10 @@ inline int publish(void* ptr, size_t size, uint32_t type_id) {
 
 inline bool unpublish(void* ptr) {
     return get_global_allocator().unpublish(ptr);
+}
+
+inline bool unpublish_by_type(uint32_t type_id) {
+    return get_global_allocator().unpublish_by_type(type_id);
 }
 
 inline bool unpublish(void* ptr, int owner_pid) {

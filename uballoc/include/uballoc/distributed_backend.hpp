@@ -1199,6 +1199,61 @@ public:
         return 0;
     }
 
+    // Liveness check for a rank's bootstrap slot, mirroring claim_rank's
+    // dead-slot detection. Used by lookup_by_type to honor the V1 contract
+    // "publisher exits → consumer lookup returns not-found (owner_process==-1)"
+    // which the V2 registry rewrite dropped (entries are never lazily cleared
+    // on owner death). Returns true iff the slot is occupied by a LIVE pid.
+    //   - pid==0: slot free (owner exited and slot not yet reclaimed) → dead.
+    //   - POSIX (is_single_node): kill(pid,0) is reliable.
+    //   - UBSE cross-node: kill returns ESRCH for ALL cross-node procs, so use
+    //     is_rank_dead_cross_node (the metadata-shm stage probe claim_rank uses).
+    bool is_rank_alive(int rank) {
+        if (!bootstrap_block_ || rank < 0 ||
+            rank >= static_cast<int>(MAX_PROCESSES)) return false;
+        int32_t pid = bootstrap_block_->slots[rank].pid.load(std::memory_order_acquire);
+        if (pid == 0) return false;  // slot free
+        if (pid == static_cast<int32_t>(::getpid())) return true;  // self
+        if constexpr (ShmProviderT::is_single_node) {
+            return !(::kill(pid, 0) == -1 && errno == ESRCH);
+        } else {
+            // Mirror claim_rank's dead-slot detection exactly. A subtle but
+            // critical case: slot_node==0 (the rank's assign_node_index hasn't
+            // completed yet — e.g. P1 just claimed its slot and hasn't run
+            // assign_node_index to publish its node_slot_id). For a cross-node
+            // alive rank, kill(pid,0) ALWAYS returns ESRCH (kernel can't see
+            // cross-node pids). If we trust kill here we'd false-positive the
+            // cross-node peer as dead → lookup_by_type returns not-found →
+            // lookup_by_type_blocking times out (this broke published_example
+            // and made ub_example/distributed_example crawl). claim_rank
+            // handles this with a ubs_mem_shm_get double-check (the metadata
+            // shm exists & is not DELETING for a starting-up rank); replicate
+            // that here. Same-node alive: kill returns 0. Cross-node alive:
+            // kill returns ESRCH but is_rank_dead_cross_node returns false.
+            uint32_t slot_node = bootstrap_block_->slots[rank].node_slot_id
+                .load(std::memory_order_acquire);
+            if (slot_node != 0 && slot_node != local_node_slot_id_) {
+                // Definitively cross-node — kill always returns ESRCH; probe
+                // the metadata shm stage instead, same as claim_rank.
+                return !ShmProviderT::is_rank_dead_cross_node(heap_id_, rank);
+            }
+            // Same node (slot_node == local_node_slot_id_), or slot_node==0
+            // (assign_node_index not yet run). kill(pid,0) is reliable for
+            // same-node; for the slot_node==0 cross-node startup window it
+            // returns ESRCH, so double-check with is_rank_dead_cross_node.
+            if (::kill(pid, 0) == 0) return true;  // same-node alive
+            if (errno != ESRCH) return true;       // EPERM etc. → still alive
+            // ESRCH: same-node dead, OR cross-node alive (slot_node==0 window).
+            // Disambiguate: a same-node dead rank's metadata shm is gone/not-
+            // exist; a cross-node alive rank's exists (CREATING/EXIST). Treat
+            // "not dead cross-node" as alive.
+            if (slot_node == 0) {
+                return !ShmProviderT::is_rank_dead_cross_node(heap_id_, rank);
+            }
+            return false;  // same-node + ESRCH → dead
+        }
+    }
+
     // NodeDefault means "the creating rank's own node" — the historical
     // behavior, reproduced exactly (provider slot 0 = local).
     static constexpr uint32_t kNodeDefault = UINT32_MAX;
@@ -2142,7 +2197,54 @@ public:
         return res;
     }
 
-    // detach_with_refcount — close fd, decrement, conditional detach (§2c, §9a)
+    // Published registry shm helpers (million_type_id_registry.md §2.3).
+    // Chunk 0 keeps the legacy single-shm name; chunks 1..N (large
+    // registries split at the daemon's ~160 MB shm cap) get a -N suffix.
+    std::string registry_shm_name(size_t chunk = 0) const {
+        auto base = ShmProviderT::shm_registry_name(heap_id_);
+        return chunk == 0 ? base : base + "-" + std::to_string(chunk);
+    }
+
+    Result<ShmHandle> shm_try_create_registry(const std::string& name, size_t size) {
+        return ShmProviderT::shm_try_create(name, size);
+    }
+
+    Result<ShmHandle> shm_attach_registry(const std::string& name) {
+        return ShmProviderT::shm_attach(name);
+    }
+
+    int registry_handle_fd(ShmHandle h) {
+        return ShmProviderT::shm_handle_fd(h);
+    }
+
+    void registry_close(ShmHandle h) {
+        // Close the fd ONLY. Do NOT call the deprecated shm_close(), which
+        // does an unconditional shm_detach_by_name() — that releases the
+        // node-level borrow even while OTHER processes on the same node
+        // still hold an attach to this heap-level registry shm. On UBSE
+        // (multi-proc-per-node) a premature detach lets a subsequent
+        // shm_unlink (test cleanup) delete the shm under a live mapping →
+        // SIGBUS/SIGSEGV. The node borrow is released naturally as local
+        // processes exit (the UBSE daemon defers shm deletion until all
+        // borrows, local and remote, are gone), or via shm_unlink in the
+        // heap teardown path. This mirrors the fd-close half of
+        // detach_with_refcount; the registry is heap-level (not a
+        // per-segment region) so it has no per-segment refcount slot and
+        // the detach is intentionally deferred to process exit / heap unlink.
+        ShmProviderT::shm_close_fd(h);
+    }
+
+    // Unlink (detach + delete) a published-registry shm by name. Used by the
+    // heap teardown path (reset()): the registry is heap-level (ub-<heap>-
+    // registry, no per-rank suffix), so it is NOT covered by unlink_node_shms
+    // (UBSE) or cleanup_own_shms (POSIX), and P2#4's registry_close→shm_close_fd
+    // removed the shm_detach_by_name that previously let the UBSE daemon
+    // auto-clean the registry. Without an explicit unlink the registry shm
+    // leaks across runs. The caller MUST munmap + close_fd the registry first
+    // (UBSE shm_detach_by_name returns 1005 if an active mmap/fd remains).
+    void registry_unlink(const std::string& name) {
+        ShmProviderT::shm_unlink(name);
+    }
     // Used by detach_all_regions, error paths in attach/create, and the
     // uffd-attached cleanup. The handle's fd is always closed; the
     // shm_detach_by_name is only called when refcount==0 (last on node).

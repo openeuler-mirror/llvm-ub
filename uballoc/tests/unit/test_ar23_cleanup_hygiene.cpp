@@ -113,7 +113,17 @@ void dt23_1_cleanup_leaves_zero_residue(const std::string& heap_id) {
     cleanup_all_distributed_shms(8, heap_id);
  
     // Verify zero residue under the heap's prefix.
-    size_t after = count_shms_under_prefix(heap_id);
+    // UBSE's shm_unlink is asynchronous: the daemon frees the shm in the
+    // background, so an immediate shm_list_with_prefix may still see names
+    // that were just unlinked. Poll for up to 10s (daemon typically clears
+    // within 1-2s on an idle cluster). POSIX is synchronous, so this is a
+    // no-op there (first iteration already returns 0).
+    size_t after = 0;
+    for (int poll = 0; poll < 100; ++poll) {
+        after = count_shms_under_prefix(heap_id);
+        if (after == 0) break;
+        ::usleep(100000);  // 100ms
+    }
     if (after != 0) {
         std::cerr << "  FAIL: " << after << " shms remain under prefix '"
                   << ShmProvider::heap_shm_prefix(heap_id) << "':" << std::endl;
