@@ -762,6 +762,11 @@ public:
         uffd_uninstall(/*is_fork_child=*/false);
         fh_uninstall();
 
+        // Whether THIS reset() should unlink the heap-level registry shm(s).
+        // Set per-backend below, consumed after soft_reset(). See the block
+        // after soft_reset() for the full rationale.
+        bool registry_should_unlink = false;
+
         if constexpr (BackendT::ShmProvider::has_reliable_unreferenced_check) {
             // UBSE: full cleanup (same as destructor, since fork children
             // call _exit which skips destructors). Must run BEFORE
@@ -774,6 +779,9 @@ public:
                     .fetch_sub(1, std::memory_order_acq_rel);
                 am_last_on_node = (prev == 1);
             }
+            // The registry is shared by ALL procs on the node; only the LAST
+            // proc unlinks it (see the unlink block after soft_reset()).
+            registry_should_unlink = am_last_on_node;
 
             backend_.collect_node_shm_names();
             backend_.detach_all_regions();
@@ -815,10 +823,63 @@ public:
             backend_.cleanup_remote_regions();
             backend_.cleanup_own_shms();
             backend_.cleanup_bootstrap_mapping();
+            // P0 created the registry; only P0 unlinks the name. POSIX
+            // shm_unlink only removes the name — the object lives until the
+            // last fd closes, so an early-exiting P0 unlinking is safe:
+            // peers with open fds keep using it, and a new P0's
+            // shm_open-by-name (O_CREAT|O_EXCL) creates a fresh one. Guarding
+            // by rank_==0 (not "all procs exited") avoids a non-P0 proc
+            // unlinking the name mid-use (test_multi_proc_per_node: P1/P2/P3
+            // exit, then a new rank 1 re-inits and must shm_open the existing
+            // registry by name).
+            registry_should_unlink = (rank_ == 0);
+        }
+
+        // Capture registry shm names BEFORE soft_reset() (which clears
+        // heap_id_ and munmaps + close_fd's the registry chunks via
+        // cleanup_published_registry). The registry is heap-level
+        // (ub-<heap>-registry, no per-rank suffix), so it is NOT covered by
+        // unlink_node_shms (UBSE) / cleanup_own_shms (POSIX), and P2#4's
+        // registry_close→shm_close_fd removed the shm_detach_by_name that
+        // previously let the UBSE daemon auto-clean the registry. Without an
+        // explicit shm_unlink here the registry shm leaks across runs (ub-
+        // <heap>-registry residue in ubsectl after run_examples.sh).
+        //
+        // Guard with registry_should_unlink (set per-backend above): the
+        // registry is shared by ALL procs on the node, so an early-exiting
+        // proc unlinking it would break a later proc's shm_open-by-name
+        // attach (test_multi_proc_per_node: P1/P2/P3 exit, then a new rank 1
+        // re-inits and attaches the registry → "rank 1 attach chunk 0
+        // failed"). UBSE: only the LAST proc on the node unlinks (for UBSE
+        // shm_unlink detaches the node borrow + retries delete; the daemon
+        // defers the actual delete until every node's borrows are gone, so
+        // cross-node peers are unaffected). POSIX: only P0 (registry creator)
+        // unlinks the name (shm_unlink just removes the name; the object
+        // lives until the last fd closes).
+        //
+        // Unlink AFTER soft_reset() so the registry is munmap'd + fd-closed
+        // first — UBSE shm_unlink's shm_detach_by_name returns 1005 if an
+        // active mmap/fd remains (same constraint as the bootstrap shm at
+        // line ~2972). registry_should_unlink is a local captured before
+        // soft_reset (which clears bootstrap_block_), so it stays valid
+        // here. Only reset() (teardown) unlinks; fork-child soft_reset
+        // (init() line ~157) and standalone soft_reset() (line ~2627) skip
+        // it, so a fork child does NOT unlink the parent's still-live
+        // registry.
+        std::vector<std::string> registry_names_to_unlink;
+        if (registry_should_unlink) {
+            for (uint32_t c = 0; c < registry_chunk_count_; ++c) {
+                registry_names_to_unlink.push_back(
+                    backend_.registry_shm_name(c));
+            }
         }
 
         backend_.release_reservation();
         soft_reset();
+
+        for (const auto& name : registry_names_to_unlink) {
+            backend_.registry_unlink(name);
+        }
     }
 
     // Stop HeartbeatThread

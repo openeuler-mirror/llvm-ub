@@ -2233,6 +2233,18 @@ public:
         // the detach is intentionally deferred to process exit / heap unlink.
         ShmProviderT::shm_close_fd(h);
     }
+
+    // Unlink (detach + delete) a published-registry shm by name. Used by the
+    // heap teardown path (reset()): the registry is heap-level (ub-<heap>-
+    // registry, no per-rank suffix), so it is NOT covered by unlink_node_shms
+    // (UBSE) or cleanup_own_shms (POSIX), and P2#4's registry_close→shm_close_fd
+    // removed the shm_detach_by_name that previously let the UBSE daemon
+    // auto-clean the registry. Without an explicit unlink the registry shm
+    // leaks across runs. The caller MUST munmap + close_fd the registry first
+    // (UBSE shm_detach_by_name returns 1005 if an active mmap/fd remains).
+    void registry_unlink(const std::string& name) {
+        ShmProviderT::shm_unlink(name);
+    }
     // Used by detach_all_regions, error paths in attach/create, and the
     // uffd-attached cleanup. The handle's fd is always closed; the
     // shm_detach_by_name is only called when refcount==0 (last on node).
