@@ -91,6 +91,10 @@ UBALLOC_HEAP_ID=ubex ./build/ub_example 1     # Node 1
 
 ## Cross-Node Publish/Lookup
 
+There are two ways to collaborate across nodes:
+
+**Option 1: Publish/Lookup (`publish` / `lookup_by_type`)** — one side allocates and publishes, the other looks up by `type_id` and reuses the same virtual address:
+
 ```cpp
 // Node 0: publish a block
 void* p = alloc.malloc(64);
@@ -101,6 +105,21 @@ auto info = alloc.lookup_by_type(1);
 // info.address is valid on Node 1 too (same fixed VA)
 ```
 
+**Option 2: Node-targeted allocation (`malloc_on`)** — allocate directly on a specified node, no publish/lookup. The third argument is the target node index; `NodeFallback::Fail` means fail immediately if the target is unreachable (no local fallback):
+
+```cpp
+// Allocate 2MB on node 1 (this side is node 0)
+void* p = uballoc::malloc_on(2 * 1024 * 1024, /*node_index=*/1,
+                             uballoc::NodeFallback::Fail);
+
+// Verify the allocation actually landed on the target node
+assert(uballoc::node_index_of(p) == 1);
+
+uballoc::free(p);
+```
+
+Use `malloc_on` when the producer already knows which node the data should land on (e.g. placing data on the compute node by NUMA affinity). Use `publish`/`lookup_by_type` when the allocator and consumer are decoupled and the consumer discovers the data on its own.
+
 ## Shm Providers
 
 | Provider | Header | Use Case |
@@ -110,9 +129,7 @@ auto info = alloc.lookup_by_type(1);
 
 ## Crash Cleanup
 
-On normal process exit, shms are automatically cleaned up (detached and
-deleted via `shm_unlink`). The cleanup script is only needed for crashed
-processes that didn't run the destructor:
+On normal exit you **must call `finalize()` explicitly** — it detaches all shms, waits for them to become unreferenced, and deletes them via `shm_unlink`. **Exiting without calling `finalize()` leaves shms behind**. The cleanup script is for residue from crashed processes (no destructor ran) or cases where `finalize()` was missed:
 
 ```bash
 # UBShmProvider (ubse) — discovers existing shms and attacher nodes via ubsectl
@@ -125,9 +142,27 @@ UBALLOC_HEAP_ID=myheap ./scripts/cleanup_shms_ub.sh   # custom heap_id
 
 ## Tests
 
+Unit tests (POSIX or UBSE backend, single node):
+
 ```bash
 cd build && ctest --output-on-failure
 ```
+
+Two-node example regression (UBSE backend only): `scripts/run_examples.sh` runs P0 locally and P1 on a remote node via SSH, covering all two-node examples under `example/`, with automatic shm cleanup before/after each example.
+
+```bash
+# Basic usage (remote_host is the SSH hostname/IP of the P1 node)
+./scripts/run_examples.sh node2
+./scripts/run_examples.sh 192.168.x.x
+
+# Print full P0/P1 output (default: only starting/PASS/FAIL)
+./scripts/run_examples.sh -v node2
+
+# Specify the remote build dir when the two nodes have different install paths
+REMOTE_BUILD_DIR=/home/foo/llvm-ub/uballoc/build ./scripts/run_examples.sh node2
+```
+
+Prerequisites: both nodes built with the UBSE backend, passwordless SSH from this node to `remote_host`, and `ubsectl` in PATH on both. `fault_handler_example` requires userfaultfd on both nodes (otherwise it is auto-SKIPped with a reason printed in the summary).
 
 ## Documentation
 

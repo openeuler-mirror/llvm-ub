@@ -86,6 +86,10 @@ UBALLOC_HEAP_ID=ubex ./build/ub_example 1     # 节点 1
 
 ## 跨节点发布/查找
 
+跨节点协作有两种方式：
+
+**方式一：发布/查找（publish / lookup_by_type）** —— 一端分配后发布，另一端按 type_id 查找复用同一虚址：
+
 ```cpp
 // 节点 0：发布一个块
 void* p = alloc.malloc(64);
@@ -96,6 +100,21 @@ auto info = alloc.lookup_by_type(1);
 // info.address 在节点 1 上同样有效（相同固定虚址）
 ```
 
+**方式二：节点定向分配（malloc_on）** —— 直接在指定节点上分配，无需发布-查找。第三个参数指定目标节点索引，`NodeFallback::Fail` 表示目标不可达时直接失败（不回退到本地）：
+
+```cpp
+// 在节点 1 上分配 2MB（本端为节点 0）
+void* p = uballoc::malloc_on(2 * 1024 * 1024, /*node_index=*/1,
+                             uballoc::NodeFallback::Fail);
+
+// 验证分配确实落在目标节点
+assert(uballoc::node_index_of(p) == 1);
+
+uballoc::free(p);
+```
+
+`malloc_on` 适用于生产者预先知道数据该落在哪个节点的场景（如按 NUMA 亲和性把数据放到计算节点）。`publish`/`lookup_by_type` 适用于分配方与使用方解耦、由消费方主动发现数据的场景。
+
 ## 共享内存后端
 
 | 后端 | 头文件 | 适用场景 |
@@ -105,8 +124,7 @@ auto info = alloc.lookup_by_type(1);
 
 ## 崩溃清理
 
-正常进程退出时，共享内存会自动清理（detach 并通过 `shm_unlink` 删除）。
-清理脚本仅用于崩溃进程（未执行析构函数）的残留资源：
+正常退出时**必须显式调用 `finalize()`** —— 它会 detach 所有 shm、等待无人引用后通过 `shm_unlink` 删除。**未调 `finalize()` 直接退出会残留 shm**。清理脚本用于崩溃进程（未执行析构）或遗漏 `finalize()` 的残留资源：
 
 ```bash
 # UBShmProvider（ubse）—— 通过 ubsectl 发现已有 shm 及挂接节点
@@ -119,9 +137,27 @@ UBALLOC_HEAP_ID=myheap ./scripts/cleanup_shms_ub.sh   # 自定义 heap_id
 
 ## 测试
 
+单元测试（POSIX 或 UBSE 后端，单机）：
+
 ```bash
 cd build && ctest --output-on-failure
 ```
+
+双节点 example 回归（仅 UBSE 后端）：`scripts/run_examples.sh` 在本地跑 P0、经 SSH 在远端跑 P1，覆盖 `example/` 下全部双节点示例，每个示例前后自动做 shm 清理。
+
+```bash
+# 基本用法（remote_host 为 P1 所在节点的 SSH 主机名/IP）
+./scripts/run_examples.sh node2
+./scripts/run_examples.sh 192.168.x.x
+
+# 打印 P0/P1 的完整输出（默认只显示 starting/PASS/FAIL）
+./scripts/run_examples.sh -v node2
+
+# 两节点构建路径不同时指定远端构建目录
+REMOTE_BUILD_DIR=/home/foo/llvm-ub/uballoc/build ./scripts/run_examples.sh node2
+```
+
+前提：两端均为 UBSE 后端构建、本端到 `remote_host` 免密 SSH、两端 `ubsectl` 在 PATH。`fault_handler_example` 需两端 userfaultfd 可用（否则自动 SKIP 并在汇总打印原因）。
 
 ## 文档
 
