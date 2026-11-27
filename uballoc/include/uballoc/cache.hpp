@@ -47,6 +47,27 @@ inline std::atomic<NodeGrowFn>& grow_fn_large_on() {
     return fn;
 }
 
+inline std::atomic<NodeGrowFn>& grow_fn_huge_on() {
+    static std::atomic<NodeGrowFn> fn{nullptr};
+    return fn;
+}
+
+// Backing node of a huge slot (flat slot index within the owning rank's
+// huge VA space) -> SegmentDescriptor.provider_node of the segment the
+// slot lives in (slot / HUGE_SLOTS_PER_SEGMENT). Injected by
+// GlobalAllocator::init(); UINT32_MAX = unknown/unmapped.
+//
+// Callers MUST pass a flat slot index (any slot within the target segment
+// — the function divides by HUGE_SLOTS_PER_SEGMENT internally). Passing a
+// SEGMENT index would be divided twice and silently query the wrong
+// segment (the PR#28 P1 bug in huge.hpp's scan_and_claim node filter).
+using HugeSlotBackingFn = uint32_t(*)(size_t);
+
+inline std::atomic<HugeSlotBackingFn>& huge_slot_backing_node_fn() {
+    static std::atomic<HugeSlotBackingFn> fn{nullptr};
+    return fn;
+}
+
 using CheckRemoteFn = bool(*)();
 
 inline std::atomic<CheckRemoteFn>& check_remote_fn() {
