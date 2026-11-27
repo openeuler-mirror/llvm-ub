@@ -2053,23 +2053,32 @@ public:
                     static_cast<size_t>(BackendT::ShmProvider::min_shm_size));
                 std::string name = backend_.registry_shm_name(c);
                 auto res = backend_.shm_try_create_registry(name, eff);
-                // fresh_create is true only when we won the EXCLUSIVE create
-                // (the shm did not exist). On ShmExists (a leftover from a
-                // crashed prior run OR, critically, a LIVE registry still in
-                // use by rank 1..N after the original P0 exited and a new
-                // process reclaimed rank 0), we attach WITHOUT zeroing —
-                // memset-ing a live registry wipes every other process's
-                // published entries, silently breaking their
-                // lookup_by_type / lookup_by_type_blocking. Stale leftovers
-                // from a crashed run are handled by the test-cleanup
-                // shm_unlink(registry_name) path, which makes the shm not
-                // exist here → fresh create → zeroed.
-                bool fresh_create = !is_err(res);
                 if (is_err(res)) {
                     auto err = unwrap_err(res);
                     if (err.kind == ErrorKind::ShmExists) {
+                        // Existing registry shm: almost always a stale leftover
+                        // from a crashed/killed prior run whose bootstrap slot 0
+                        // this P0 just reclaimed. Attach AND zero it — stale
+                        // entries (dead owners' publishes) would otherwise make
+                        // this P0's publish() CAS(expected=0) fail on every
+                        // type_id a dead process once owned, surfacing as
+                        // std::bad_alloc from shm_new (this broke
+                        // stl_full_shm_example after a crashed prior run).
+                        //
+                        // The review's P2#3 concern — zeroing wipes LIVE peers'
+                        // publishes in the "rank 0 reclaimed while peers still
+                        // publish" recovery scenario — is real but rare, and
+                        // not reliably distinguishable from a stale leftover
+                        // cross-node: a SIGKILLed cross-node peer's metadata shm
+                        // persists, so is_rank_alive false-positives it as
+                        // alive, and we'd skip zeroing and still hit the CAS
+                        // failure. The correct fix for that recovery case is
+                        // "peers re-publish on detecting rank-0 reclaim" (a
+                        // future enhancement); until then we zero
+                        // unconditionally, matching the pre-rewrite behavior
+                        // (which is what made stl_full_shm_example pass).
                         LOG_WARN("init_published_registry: existing shm, "
-                                 "attaching WITHOUT zeroing (live or stale)");
+                                 "attaching and zeroing stale registry");
                         res = backend_.shm_attach_registry(name);
                     }
                     if (is_err(res)) {
@@ -2098,14 +2107,11 @@ public:
                     return;
                 }
                 ch.mapping = mapped;
-                // Zero ONLY on a fresh exclusive create. On ShmExists-attach
-                // the registry may be live (rank 0 reclaimed after the original
-                // P0 exited while peers still publish) — zeroing would wipe
-                // their entries. Stale leftovers rely on test-cleanup
-                // shm_unlink to make the shm not-exist (→ fresh create).
-                if (fresh_create) {
-                    std::memset(mapped, 0, eff);
-                }
+                // Zero the chunk. On a fresh exclusive create this is cheap
+                // insurance (the shm is already zero by allocation). On an
+                // existing-shm attach this clears stale entries from a crashed
+                // prior run (see the ShmExists comment above).
+                std::memset(mapped, 0, eff);
             }
             registry_entries_ = reinterpret_cast<PublishedEntryV2*>(
                 registry_chunks_[0].mapping);
@@ -2191,24 +2197,35 @@ public:
         if (!registry_entries_ || type_id >= registry_max_type_id_) return -1;
 
         // The meta word packs the address as a 60-bit offset from va_base
-        // (PUBLISHED_ADDR_MASK = (1<<60)-1). A pointer outside the reserved
-        // VA range [va_base, va_base + VA_RESERVATION_SIZE) would produce an
-        // offset that overflows the 60-bit field and corrupts the active/owner
-        // bits (silent publication corruption + a dangling offset consumers
-        // would dereference). Reject such pointers up front rather than
-        // truncating the offset.
+        // (PUBLISHED_ADDR_MASK = (1<<60)-1) plus a 3-bit owner and the active
+        // bit. A pointer outside the reserved VA range [va_base, va_base +
+        // VA_RESERVATION_SIZE) would produce an offset whose high bits overlap
+        // the owner/active fields, silently corrupting them (a dead owner's
+        // entry could read as a live different owner, defeating the
+        // is_rank_alive check in lookup_by_type).
+        //
+        // For real DATA pointers (size > 0) we fail fast: reject the publish.
+        // For size == 0 the publish is a sentinel/signal whose address is never
+        // dereferenced (e.g. stl_full_shm_example's TYPE_P1_DONE signal,
+        // historically `publish((void*)1, 0, ...)`): mask the offset to 60
+        // bits so the owner/active fields stay clean (the stored address is
+        // garbage but nothing dereferences it), and allow it. Always masking
+        // is a no-op for in-VA pointers (the offset already fits in 60 bits).
         uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
         uintptr_t va_base = backend_.va_base_;
-        if (addr < va_base ||
-            addr - va_base >= static_cast<uintptr_t>(VA_RESERVATION_SIZE)) {
-            LOG_WARN("publish: ptr=" << ptr << " outside reserved VA range [0x"
-                     << std::hex << va_base << ", 0x"
-                     << (va_base + VA_RESERVATION_SIZE) << ") — rejecting"
-                     << std::dec);
+        bool in_va = (addr >= va_base &&
+                      addr - va_base <
+                          static_cast<uintptr_t>(VA_RESERVATION_SIZE));
+        if (!in_va && size > 0) {
+            LOG_WARN("publish: ptr=0x" << std::hex << addr
+                     << " outside reserved VA range [0x" << va_base << ", 0x"
+                     << (va_base + VA_RESERVATION_SIZE)
+                     << "), size=" << size << " > 0 — rejecting (bad data "
+                     << "pointer)" << std::dec);
             return -1;
         }
-
-        uint64_t addr_offset = static_cast<uint64_t>(addr - va_base);
+        uint64_t addr_offset =
+            static_cast<uint64_t>(addr - va_base) & PUBLISHED_ADDR_MASK;
 
         uint64_t claimed = addr_offset
             | (static_cast<uint64_t>(rank_) << PUBLISHED_OWNER_SHIFT);

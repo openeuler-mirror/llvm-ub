@@ -1217,15 +1217,40 @@ public:
         if constexpr (ShmProviderT::is_single_node) {
             return !(::kill(pid, 0) == -1 && errno == ESRCH);
         } else {
+            // Mirror claim_rank's dead-slot detection exactly. A subtle but
+            // critical case: slot_node==0 (the rank's assign_node_index hasn't
+            // completed yet — e.g. P1 just claimed its slot and hasn't run
+            // assign_node_index to publish its node_slot_id). For a cross-node
+            // alive rank, kill(pid,0) ALWAYS returns ESRCH (kernel can't see
+            // cross-node pids). If we trust kill here we'd false-positive the
+            // cross-node peer as dead → lookup_by_type returns not-found →
+            // lookup_by_type_blocking times out (this broke published_example
+            // and made ub_example/distributed_example crawl). claim_rank
+            // handles this with a ubs_mem_shm_get double-check (the metadata
+            // shm exists & is not DELETING for a starting-up rank); replicate
+            // that here. Same-node alive: kill returns 0. Cross-node alive:
+            // kill returns ESRCH but is_rank_dead_cross_node returns false.
             uint32_t slot_node = bootstrap_block_->slots[rank].node_slot_id
                 .load(std::memory_order_acquire);
-            if (slot_node == local_node_slot_id_ || slot_node == 0) {
-                // Same node — kill(pid,0) is reliable.
-                return !(::kill(pid, 0) == -1 && errno == ESRCH);
+            if (slot_node != 0 && slot_node != local_node_slot_id_) {
+                // Definitively cross-node — kill always returns ESRCH; probe
+                // the metadata shm stage instead, same as claim_rank.
+                return !ShmProviderT::is_rank_dead_cross_node(heap_id_, rank);
             }
-            // Cross-node (UBSE) — kill always returns ESRCH; probe the
-            // metadata shm stage instead, same as claim_rank.
-            return !ShmProviderT::is_rank_dead_cross_node(heap_id_, rank);
+            // Same node (slot_node == local_node_slot_id_), or slot_node==0
+            // (assign_node_index not yet run). kill(pid,0) is reliable for
+            // same-node; for the slot_node==0 cross-node startup window it
+            // returns ESRCH, so double-check with is_rank_dead_cross_node.
+            if (::kill(pid, 0) == 0) return true;  // same-node alive
+            if (errno != ESRCH) return true;       // EPERM etc. → still alive
+            // ESRCH: same-node dead, OR cross-node alive (slot_node==0 window).
+            // Disambiguate: a same-node dead rank's metadata shm is gone/not-
+            // exist; a cross-node alive rank's exists (CREATING/EXIST). Treat
+            // "not dead cross-node" as alive.
+            if (slot_node == 0) {
+                return !ShmProviderT::is_rank_dead_cross_node(heap_id_, rank);
+            }
+            return false;  // same-node + ESRCH → dead
         }
     }
 
