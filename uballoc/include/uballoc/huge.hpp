@@ -273,7 +273,15 @@ struct Huge {
                     size_t last_seg = (i + slot_count - 1) / HUGE_SLOTS_PER_SEGMENT;
                     bool node_ok = true;
                     for (size_t sg = first_seg; sg <= last_seg; ++sg) {
-                        if (backing_fn(sg) != node_filter) {
+                        // backing_fn's contract is a FLAT slot index (see
+                        // huge_slot_backing_static in global.hpp: it internally
+                        // divides by HUGE_SLOTS_PER_SEGMENT to get the seg).
+                        // sg here is a SEGMENT index, so convert back to that
+                        // segment's first slot index before calling. Passing
+                        // sg directly would be divided twice, querying the
+                        // wrong segment (e.g. seg 0..63 all return seg 0's
+                        // provider_node) and silently breaking node targeting.
+                        if (backing_fn(sg * HUGE_SLOTS_PER_SEGMENT) != node_filter) {
                             node_ok = false;
                             // Skip past the whole mismatching segment.
                             next_i = (sg + 1) * HUGE_SLOTS_PER_SEGMENT;
