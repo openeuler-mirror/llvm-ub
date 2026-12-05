@@ -146,6 +146,28 @@ public:
     // recommended pattern for code that touches remote shms before any
     // allocator call.
     // -----------------------------------------------------------------------
+    // Fork-child detection for init().
+    //
+    // Default: a pthread_atfork child handler sets forked_ in the child, so the
+    // check is one atomic load with no syscall. (Calling getpid() here instead
+    // costs a syscall on every malloc/free once a thread has an allocator.)
+    // Set UBALLOC_FORK_CHECK=getpid to use the getpid() comparison instead.
+    static bool& fork_check_getpid() {
+        static bool v = [] {
+            const char* e = ::getenv("UBALLOC_FORK_CHECK");
+            return e && std::strcmp(e, "getpid") == 0;
+        }();
+        return v;
+    }
+    static void on_fork_child() {
+        forked_.store(true, std::memory_order_relaxed);
+    }
+    bool forked_since_init() {
+        if (fork_check_getpid()) return ::getpid() != init_pid_;
+        return forked_.load(std::memory_order_relaxed);
+    }
+    inline static std::atomic<bool> forked_{false};
+
     void init() {
         // Fork-child detection: if forked after init, clear inherited
         // state so init() re-runs (claim_rank gives child its own rank).
@@ -153,7 +175,7 @@ public:
         // publish/lookup/init_thread etc. also benefit.
         // Gated by tl_allocator_ptr_ (non-null = inherited from parent)
         // so first-time init never calls getpid(). (PR #25 P2-2)
-        if (initialized_ && tl_allocator_ptr_ && init_pid_ != 0 && ::getpid() != init_pid_) {
+        if (initialized_ && tl_allocator_ptr_ && forked_since_init()) {
             soft_reset();
         }
         if (initialized_) {
@@ -513,6 +535,12 @@ public:
 
         initialized_ = true;
         init_pid_ = ::getpid();
+        // Registered once: the child handler runs in a forked child only.
+        static const bool atfork_registered = [] {
+            return ::pthread_atfork(nullptr, nullptr, &GlobalAllocator<BackendT>::on_fork_child) == 0;
+        }();
+        if (!atfork_registered) fork_check_getpid() = true;   // fall back if registration failed
+        forked_.store(false, std::memory_order_relaxed);
         ensure_thread_init();
 
         ReclaimMode mode = parse_reclaim_mode_from_env();
