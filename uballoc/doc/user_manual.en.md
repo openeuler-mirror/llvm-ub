@@ -1312,6 +1312,64 @@ if (frag > 1.5) {  // fragmentation ratio > 1.5, start defrag
 
 ---
 
+### uballoc_cache_writeback
+
+Clean cache lines covering `[pointer, pointer+len)` to the Point of Coherency (ARMv8: `dc cvac` + `dsb sy`) so a peer reader, after calling `uballoc_cache_invalidate` on its side, observes the fresh data. Used to publish writes on CC (cacheable) cross-node segments.
+
+**C API:**
+
+```c
+bool uballoc_cache_writeback(void *pointer, size_t len);
+```
+
+**C++ API:**
+
+```cpp
+bool uballoc::cache_writeback(void* ptr, size_t len);
+```
+
+| Parameter | Description | Range | I/O |
+|-----------|-------------|-------|-----|
+| `pointer` | Pointer into a CC segment | non-NULL | input |
+| `len` | Number of bytes to clean | > 0 | input |
+
+Returns: `true` on success, `false` if rejected (NC segment, foreign pointer, NULL, zero length, or uninitialized).
+
+**Protocol:** call AFTER the release store (`write data → store flag → cache_writeback`), so the freshly-stored flag is flushed to PoC along with the payload. Calling writeback before the store leaves the store dirty in cache, invisible to the peer.
+
+**Safety gate:** the segment backing `pointer` MUST be CC. NC segments are rejected (returns `false`) — NC is strongly consistent, so explicit maintenance is unnecessary and unsafe (the node-killer lesson). POSIX is a no-op (CC flag is a no-op; all segments are NC).
+
+---
+
+### uballoc_cache_invalidate
+
+Clean+invalidate cache lines covering `[pointer, pointer+len)` (ARMv8: `dc civac` + `dsb sy`) so the next read fetches fresh data from the Point of Coherency. Pairs with `uballoc_cache_writeback` on the writer side.
+
+**C API:**
+
+```c
+bool uballoc_cache_invalidate(void *pointer, size_t len);
+```
+
+**C++ API:**
+
+```cpp
+bool uballoc::cache_invalidate(void* ptr, size_t len);
+```
+
+| Parameter | Description | Range | I/O |
+|-----------|-------------|-------|-----|
+| `pointer` | Pointer into a CC segment | non-NULL | input |
+| `len` | Number of bytes to invalidate | > 0 | input |
+
+Returns: `true` on success, `false` if rejected (NC segment, foreign pointer, NULL, zero length, or uninitialized).
+
+**Important:** ARMv8 `dc civac` first cleans dirty lines to PoC, then invalidates. The caller MUST NOT have written to `[pointer, pointer+len)` (or any byte sharing a 64B cache line with it) since the last `cache_writeback` — otherwise the clean step writes the caller's stale dirty copy back to PoC, clobbering the peer writer's just-published data ("lost update"). Split fields a peer mutates (e.g. a spinlock) from read-only payload fields into separate 64B cache lines.
+
+**Safety gate:** same as `uballoc_cache_writeback` — CC segments only, NC rejected.
+
+---
+
 # FAQ
 
 This section summarizes high-frequency behavior semantics and usage constraints to help avoid common pitfalls.

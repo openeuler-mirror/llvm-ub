@@ -1308,6 +1308,64 @@ if (frag > 1.5) {  // 碎片率 > 1.5，启动整理
 
 ---
 
+### uballoc_cache_writeback
+
+清理覆盖 `[pointer, pointer+len)` 的 cache 行到 Point of Coherency（ARMv8: `dc cvac` + `dsb sy`），使对端读者在调用 `uballoc_cache_invalidate` 后能观察到新数据。用于在 CC（可缓存）跨节点段上发布写入。
+
+**C API：**
+
+```c
+bool uballoc_cache_writeback(void *pointer, size_t len);
+```
+
+**C++ API：**
+
+```cpp
+bool uballoc::cache_writeback(void* ptr, size_t len);
+```
+
+| 参数 | 说明 | 范围 | 输入/输出 |
+|------|------|------|----------|
+| `pointer` | 指向 CC 段的指针 | 非 NULL | 输入 |
+| `len` | 要清理的字节数 | > 0 | 输入 |
+
+返回值：成功返回 `true`，被拒绝返回 `false`（NC 段、外部指针、NULL、零长度或未初始化）。
+
+**协议：** 在 release store **之后**调用（`写数据 → store 标志 → cache_writeback`），确保新写入的发布标志随 payload 一起刷到 PoC。在 store 之前调用 writeback 会使标志留在 cache 中，对端不可见。
+
+**安全门：** `pointer` 所在段必须是 CC 段。NC 段被拒绝（返回 `false`）——NC 已强一致，显式维护既无必要也不安全（node-killer 教训）。POSIX 上为 no-op（CC 标志在 POSIX 上是 no-op，所有段恒 NC）。
+
+---
+
+### uballoc_cache_invalidate
+
+清理+失效覆盖 `[pointer, pointer+len)` 的 cache 行（ARMv8: `dc civac` + `dsb sy`），使下次读取从 Point of Coherency 重新加载。与写方的 `uballoc_cache_writeback` 配对。
+
+**C API：**
+
+```c
+bool uballoc_cache_invalidate(void *pointer, size_t len);
+```
+
+**C++ API：**
+
+```cpp
+bool uballoc::cache_invalidate(void* ptr, size_t len);
+```
+
+| 参数 | 说明 | 范围 | 输入/输出 |
+|------|------|------|----------|
+| `pointer` | 指向 CC 段的指针 | 非 NULL | 输入 |
+| `len` | 要失效的字节数 | > 0 | 输入 |
+
+返回值：成功返回 `true`，被拒绝返回 `false`（NC 段、外部指针、NULL、零长度或未初始化）。
+
+**重要约束：** ARMv8 `dc civac` 先清理脏行到 PoC，再失效。调用方**不得**在上次 `cache_writeback` 之后写入 `[pointer, pointer+len)`（或与该范围共享 64B cache 行的任何字节）——否则清理步骤会把调用方的陈旧脏副本写回 PoC，覆盖写方刚发布的数据（"lost update"）。将对端会修改的字段（如自旋锁）与只读 payload 字段分到不同 64B cache 行。
+
+**安全门：** 同 `uballoc_cache_writeback`——仅 CC 段，NC 段被拒绝。
+
+---
+
 # 常见问题
 
 本节汇总用户高频关注的行为语义与使用约束，帮助避免常见误区。
