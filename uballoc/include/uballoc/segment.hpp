@@ -53,16 +53,16 @@ struct SegmentDescriptor {
     // see node_targeted_allocation.md §3). 0 on the single-node POSIX
     // provider. Immutable after creation, covered by the CRC span.
     uint32_t provider_node;
-    // AR-24: per-segment coherence contract. Bit COHERENCE_CC means the
+    // CC: per-segment coherence contract. Bit COHERENCE_CC means the
     // segment was created with UBS_MEM_FLAG_CACHEABLE and borrowers attach
     // WITHOUT O_SYNC (cacheable cross-node mapping). 0 = NC (the historical
     // strongly-consistent default; cross-node borrowers open with O_SYNC).
-    // The descriptor is the flag carrier (AR.md AR-24 (c): "segments are the
+    // The descriptor is the flag carrier (AR.md CC (c): "segments are the
     // flag carrier, avoiding shared-layout upheaval"). Immutable after
     // creation, covered by the CRC span — records the EFFECTIVE coherence
     // (if a CC create was requested but the daemon rejected the flag and we
     // degraded to NC, this is 0). POSIX provider always writes 0 (CC is a
-    // no-op there; equivalence per AR.md AR-24 Code phase).
+    // no-op there; equivalence per AR.md CC Code phase).
     static constexpr uint32_t COHERENCE_NC = 0x0;
     static constexpr uint32_t COHERENCE_CC = 0x1;
     uint32_t coherence_flags;

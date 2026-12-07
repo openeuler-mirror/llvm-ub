@@ -26,7 +26,7 @@ inline size_t align_up(size_t val, size_t align) {
 
 struct SharedLayout {
     static constexpr uint64_t MAGIC = 0x55BA110C00001ULL;
-    // Bumped 11→12 by AR-24: coherence_flags field added to
+    // Bumped 11→12 by CC: coherence_flags field added to
     // SegmentDescriptor, changing the binary layout and CRC span.
     // Mixed-version processes on the same heap would misread segment
     // coherence metadata (and fail the CRC check on every segment).

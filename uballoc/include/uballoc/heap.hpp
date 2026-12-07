@@ -488,13 +488,10 @@ struct Heap {
 
     void* pop(ThreadId id, B class_, SlabIndex<B> idx, Bit block) {
         SlabLocal<B>& local = slabs->local(idx);
-#ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-            asm volatile("dc civac, %0" : : "r"(&local.detached) : "memory");
-            asm volatile("dc civac, %0" : : "r"(&local.free.dense[block.row]) : "memory");
+            cache_invalidate_inner(&local.detached, sizeof(*&local.detached));
+            cache_invalidate_inner(&local.free.dense[block.row], sizeof(*&local.free.dense[block.row]));
         }
-            asm volatile("dsb sy" ::: "memory");
-#endif
 
         // Reclaim safety (see delete_segment race analysis): (idx, block)
         // may be stale if the segment was reclaimed between peek() and
@@ -567,14 +564,11 @@ struct Heap {
             }
 
             SlabLocal<B>& local = slabs->local(*idx);
-#ifdef __aarch64__
             if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-                asm volatile("dc civac, %0" : : "r"(&local.detached) : "memory");
                 Bit pk = local.free.peek_unchecked();
-                asm volatile("dc civac, %0" : : "r"(&local.free.dense[pk.row]) : "memory");
+                cache_invalidate_inner(&local.detached, sizeof(*&local.detached));
+                cache_invalidate_inner(&local.free.dense[pk.row], sizeof(*&local.free.dense[pk.row]));
             }
-            asm volatile("dsb sy" ::: "memory");
-#endif
             // Reclaim safety (see delete_segment race analysis):
             //  - detached==1: segment was reclaimed; purge stale head, retry
             //  - detached==0 but the peeked free-bit is not set: transient
@@ -793,13 +787,10 @@ struct Heap {
         }
 
         SlabLocal<B>& local = slabs->local(idx);
-#ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-            asm volatile("dc civac, %0" : : "r"(&local.owner) : "memory");
-            asm volatile("dc civac, %0" : : "r"(&local.free.dense[block.row]) : "memory");
+            cache_invalidate_inner(&local.owner, sizeof(*&local.owner));
+            cache_invalidate_inner(&local.free.dense[block.row], sizeof(*&local.free.dense[block.row]));
         }
-            asm volatile("dsb sy" ::: "memory");
-#endif
 
 #ifdef UBALLOC_RECOVER_CAS
         // disc 6 = ApplicationToSized
@@ -838,13 +829,10 @@ struct Heap {
 
     void free_remote(ThreadId id, SlabIndex<B> idx) {
         SlabLocal<B>& local_ref = slabs->local(idx);
-#ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-            asm volatile("dc civac, %0" : : "r"(&local_ref.class_) : "memory");
-            asm volatile("dc civac, %0" : : "r"(&local_ref.owner) : "memory");
+            cache_invalidate_inner(&local_ref.class_, sizeof(*&local_ref.class_));
+            cache_invalidate_inner(&local_ref.owner, sizeof(*&local_ref.owner));
         }
-            asm volatile("dsb sy" ::: "memory");
-#endif
         uint8_t class_raw = local_ref.class_.load(std::memory_order_relaxed);
         B class_ = B::from_index(class_raw).value_or(B());
 

@@ -26,11 +26,11 @@ struct UBShmProvider {
     static constexpr size_t min_shm_size = 4 * 1024 * 1024;
     static constexpr size_t shm_size_granularity = 2 * 1024 * 1024;
 
-    // AR-24 (d): feature-bit probing. uballoc uses the Share mechanism, so
+    // CC (d): feature-bit probing. uballoc uses the Share mechanism, so
     // Share(CC)+ (bit 3 of /sys/bus/ub/ub_feature) is the relevant capability
     // bit. When set, the fabric supports cacheable cross-node Share mappings
     // and CC is the correct default (NC O_SYNC opens are rejected by the device
-    // driver on Sharing(CC)+ fabrics — see AR-24 commit 44e8be1). When clear,
+    // driver on Sharing(CC)+ fabrics — see CC commit 44e8be1). When clear,
     // only NC is usable and CC is degraded to NC by the provider.
     //
     // /sys/bus/ub/ub_feature is a hex bitmask; the textual lines after the
@@ -273,10 +273,10 @@ struct UBShmProvider {
         provider.node_cnt = 1;
 
         uint64_t flag = UBS_MEM_FLAG_NO_WR_DELAY | UBS_MEM_FLAG_SHM_ANONYMOUS;
-        // AR-24: opt-in cacheable (CC) mapping. OR the daemon flag so the
+        // CC: opt-in cacheable (CC) mapping. OR the daemon flag so the
         // lender provisions the shm with cacheableFlag=1, and the local
         // self-map (below) opens WITHOUT O_SYNC. CC is read-mostly; the
-        // application owns cache maintenance (see AR-25). The daemon may
+        // application owns cache maintenance (see CC). The daemon may
         // silently ignore the flag on hardware that does not support CC —
         // the attach path detects this (CC requested but device rejects
         // non-O_SYNC open) and the caller falls back to NC.
@@ -300,12 +300,12 @@ struct UBShmProvider {
         }
         if (ret != 0) {
             if (cc) {
-                // AR-24 graceful failure: the daemon rejected the CC flag
+                // CC graceful failure: the daemon rejected the CC flag
                 // (Share(CC)− on this fabric/version). Retry as plain NC
                 // so the caller can record the effective coherence and
                 // continue — read-mostly data still works under NC, just
-                // slower. (AR.md AR-24 Code phase: "degrade to NC + log".)
-                LOG_WARN("AR-24: CC create failed for " << name
+                // slower. (AR.md CC Code phase: "degrade to NC + log".)
+                LOG_WARN("CC create failed for " << name
                          << " (ret=" << ret << "), degrading to NC");
                 cc = false;
                 flag = UBS_MEM_FLAG_NO_WR_DELAY | UBS_MEM_FLAG_SHM_ANONYMOUS;
@@ -346,12 +346,12 @@ struct UBShmProvider {
     // attach as cacheable self-maps while everyone else — including this
     // creator, when creator != provider — attaches as an NC cross-node
     // borrower. The location-based coherence rules are the contract (see
-    // node_targeted_allocation.md §2). AR-24 adds an explicit opt-out of
+    // node_targeted_allocation.md §2). CC adds an explicit opt-out of
     // that contract: pass cc=true to OR UBS_MEM_FLAG_CACHEABLE, which asks
     // the daemon for a cacheable (CC) backing and lets cross-node
     // borrowers open WITHOUT O_SYNC (the "borrower must O_SYNC" rule holds
     // for NC and is intended to invert for CC — semantics need HW
-    // verification per AR-24 Campaign phase). If the daemon rejects the
+    // verification per CC Campaign phase). If the daemon rejects the
     // CC flag the create falls back to plain NC and logs a warning; the
     // caller records the EFFECTIVE coherence in the SegmentDescriptor so
     // borrowers always match the real backing.
@@ -385,7 +385,7 @@ struct UBShmProvider {
         provider.node_cnt = 1;
 
         uint64_t flag = UBS_MEM_FLAG_NO_WR_DELAY | UBS_MEM_FLAG_SHM_ANONYMOUS;
-        // AR-24: opt-in cacheable mapping (read-mostly shared data).
+        // CC: opt-in cacheable mapping (read-mostly shared data).
         if (cc) flag |= UBS_MEM_FLAG_CACHEABLE;
 
         ret = ubs_mem_shm_create(name.c_str(), size, usr_info, flag, &region, &provider);
@@ -393,12 +393,12 @@ struct UBShmProvider {
             return Error(ErrorKind::ShmExists);
         }
         if (ret != 0 && cc) {
-            // AR-24 graceful failure: daemon rejected the CC flag (Share(CC)−
+            // CC graceful failure: daemon rejected the CC flag (Share(CC)−
             // on this fabric/version). Retry as plain NC so the caller can
             // record the effective coherence and continue (read-mostly data
-            // still works under NC, just slower). (AR.md AR-24 Code phase:
+            // still works under NC, just slower). (AR.md CC Code phase:
             // "degrade to NC + log".)
-            LOG_WARN("AR-24: CC create failed for " << name
+            LOG_WARN("CC create failed for " << name
                      << " (ret=" << ret << " provider_slot=" << provider_slot_id
                      << "), degrading to NC");
             cc = false;
@@ -426,9 +426,9 @@ struct UBShmProvider {
         // succeeding inside shm_attach_inner (that call is best-effort and
         // silent on failure; relying on it for local correctness would
         // regress if it ever returns an error post-create).
-        // AR-24: a CC segment opens WITHOUT O_SYNC regardless of
+        // CC: a CC segment opens WITHOUT O_SYNC regardless of
         // self/cross (the "cross-node borrower must O_SYNC" rule inverts
-        // for CC — see AR-24 Campaign phase for HW verification).
+        // for CC — see CC Campaign phase for HW verification).
         return shm_attach_inner(name, !cc && provider_slot_id != 0, cc);
     }
 
@@ -487,12 +487,12 @@ struct UBShmProvider {
             nc = false;
         }
 
-        // AR-24: CC segments open WITHOUT O_SYNC regardless of self/cross.
+        // CC: CC segments open WITHOUT O_SYNC regardless of self/cross.
         // The "cross-node borrower must O_SYNC" rule holds for NC and is
         // intended to invert for CC (semantics need HW verification per
-        // AR-24 Campaign phase). For the Code phase, CC is feature-gated
+        // CC Campaign phase). For the Code phase, CC is feature-gated
         // and degrades to NC + log on open failure below (graceful failure
-        // per AR.md AR-24 Code phase).
+        // per AR.md CC Code phase).
         if (cc) nc = false;
 
         // Re-register the no-op log callback after ubs_mem_shm_attach.
@@ -532,11 +532,11 @@ struct UBShmProvider {
             flags |= O_SYNC;
         int fd = open(device_path, flags);
         if (fd == -1 && cc && (errno == EPERM || errno == EINVAL)) {
-            // AR-24 graceful failure: daemon rejected a CC (non-O_SYNC)
+            // CC graceful failure: daemon rejected a CC (non-O_SYNC)
             // cross-node open — fabric/version does not support cacheable
             // attaches for this shm. Retry with O_SYNC (NC) and log.
-            // (AR.md AR-24 Code phase: "degrade to NC + log".)
-            LOG_WARN("AR-24: CC attach open failed for " << name
+            // (AR.md CC Code phase: "degrade to NC + log".)
+            LOG_WARN("CC attach open failed for " << name
                      << " (" << strerror(errno) << "), retrying with O_SYNC (NC)");
             nc = true;
             flags = O_RDWR | O_SYNC;
@@ -554,7 +554,7 @@ struct UBShmProvider {
         return handle;
     }
 
-    // AR-24: attach with an explicit coherence request. cc=true asks for a
+    // CC: attach with an explicit coherence request. cc=true asks for a
     // cacheable (non-O_SYNC) open — used by borrowers matching a CC segment
     // descriptor. The default cc=false reproduces the historical NC path.
     static Result<ShmHandle> shm_attach(const std::string& name, bool cc = false) {

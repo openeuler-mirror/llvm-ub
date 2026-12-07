@@ -101,12 +101,9 @@ struct BitSet {
         size_t row = bit.row;
         size_t col = bit.col;
 
-#ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-            asm volatile("dc civac, %0" : : "r"(&dense[row]) : "memory");
-            asm volatile("dsb sy" ::: "memory");
+            cache_invalidate_inner(&dense[row], sizeof(*&dense[row]));
         }
-#endif
         if (dense[row] & (1ULL << col)) {
             LOG_WARN("BitSet::set: bit already set (row=" << row
                      << " col=" << col << ") — cross-process free race"
@@ -117,26 +114,20 @@ struct BitSet {
         count++;
         sparse |= (1ULL << row);
         flush(&dense[row], Invalidate::No);
-#ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-            asm volatile("dc cvac, %0" : : "r"(&dense[row]) : "memory");
-            asm volatile("dc cvac, %0" : : "r"(&count) : "memory");
-            asm volatile("dc cvac, %0" : : "r"(&sparse) : "memory");
-            asm volatile("dsb sy" ::: "memory");
+            cache_writeback_inner(&dense[row], sizeof(*&dense[row]));
+            cache_writeback_inner(&count, sizeof(*&count));
+            cache_writeback_inner(&sparse, sizeof(*&sparse));
         }
-#endif
     }
 
     void unset(Bit bit) {
         size_t row = bit.row;
         size_t col = bit.col;
 
-#ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-            asm volatile("dc civac, %0" : : "r"(&dense[row]) : "memory");
-            asm volatile("dsb sy" ::: "memory");
+            cache_invalidate_inner(&dense[row], sizeof(*&dense[row]));
         }
-#endif
         assert((dense[row] & (1ULL << col)) != 0);
         dense[row] &= ~(1ULL << col);
         count--;
@@ -144,14 +135,11 @@ struct BitSet {
             sparse &= ~(1ULL << row);
         }
         flush(&dense[row], Invalidate::No);
-#ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-            asm volatile("dc cvac, %0" : : "r"(&dense[row]) : "memory");
-            asm volatile("dc cvac, %0" : : "r"(&count) : "memory");
-            asm volatile("dc cvac, %0" : : "r"(&sparse) : "memory");
-            asm volatile("dsb sy" ::: "memory");
+            cache_writeback_inner(&dense[row], sizeof(*&dense[row]));
+            cache_writeback_inner(&count, sizeof(*&count));
+            cache_writeback_inner(&sparse, sizeof(*&sparse));
         }
-#endif
     }
     
     uint64_t len() const { return count; }

@@ -155,7 +155,7 @@ inline std::atomic<uint64_t>& stats_freed_from_app() {
 
 enum class Invalidate { No, Yes };
 
-// AR-24: global CC mode flag. Set by do_lazy_init from config.cc_default_.
+// CC: global CC mode flag. Set by do_lazy_init from config.cc_default_.
 // Used by allocator-internal code (bitset, heap, slab) to conditionally
 // apply cache maintenance only in CC mode — zero overhead in NC mode.
 inline std::atomic<bool>& cc_mode_enabled() {
@@ -163,7 +163,7 @@ inline std::atomic<bool>& cc_mode_enabled() {
     return enabled;
 }
 
-// AR-25: cache maintenance primitives for the explicit public API
+// CC: cache maintenance primitives for the explicit public API
 // (uballoc_cache_writeback / uballoc_cache_invalidate). These are ALWAYS
 // compiled (not gated by UBALLOC_RECOVER_FLUSH) — the explicit API is the
 // only sanctioned path for application-managed cache maintenance on CC

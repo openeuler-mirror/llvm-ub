@@ -289,12 +289,9 @@ struct Slab {
             l.own(id);
             l.next.store(next_val, std::memory_order_relaxed);
             flush(&l.next, Invalidate::No);
-#ifdef __aarch64__
             if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-                asm volatile("dc cvac, %0" : : "r"(&l.next) : "memory");
-                asm volatile("dsb sy" ::: "memory");
+                cache_writeback_inner(&l.next, sizeof(*&l.next));
             }
-#endif
         }
     }
 
@@ -332,13 +329,10 @@ public:
         while (head_) {
             SlabIndex<B> h = *head_;
             SlabLocal<B>& l = slabs.local(h);
-#ifdef __aarch64__
             if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-                asm volatile("dc civac, %0" : : "r"(&l.detached) : "memory");
-                asm volatile("dc civac, %0" : : "r"(&l.next) : "memory");
+                cache_invalidate_inner(&l.detached, sizeof(*&l.detached));
+                cache_invalidate_inner(&l.next, sizeof(*&l.next));
             }
-            asm volatile("dsb sy" ::: "memory");
-#endif
             if (l.detached.load(std::memory_order_relaxed) != 0) {
                 uint32_t next = l.next.load(std::memory_order_relaxed);
                 head_ = (next > 0) ? std::optional<SlabIndex<B>>(SlabIndex<B>::unpack(next)) : std::nullopt;
@@ -357,20 +351,14 @@ public:
 
     void push(Slab<B>& slabs, SlabIndex<B> idx) {
         SlabLocal<B>& l = slabs.local(idx);
-#ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-            asm volatile("dc civac, %0" : : "r"(&l.next) : "memory");
+            cache_invalidate_inner(&l.next, sizeof(*&l.next));
         }
-            asm volatile("dsb sy" ::: "memory");
-#endif
         l.next.store(head_ ? head_->internal() : 0, std::memory_order_relaxed);
         flush(&l.next, Invalidate::No);
-#ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-            asm volatile("dc cvac, %0" : : "r"(&l.next) : "memory");
-            asm volatile("dsb sy" ::: "memory");
+            cache_writeback_inner(&l.next, sizeof(*&l.next));
         }
-#endif
         fence();
         head_ = idx;
         flush(&head_, Invalidate::No);
@@ -440,20 +428,14 @@ struct SlabStackGlobal {
             // Side effect: link tail's next to old head
             uint32_t next_val = old_state.inner ? old_state.inner->internal() : 0;
             SlabLocal<B>& tail = slabs.local(tail_idx);
-#ifdef __aarch64__
             if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-                asm volatile("dc civac, %0" : : "r"(&tail.next) : "memory");
+                cache_invalidate_inner(&tail.next, sizeof(*&tail.next));
             }
-            asm volatile("dsb sy" ::: "memory");
-#endif
             tail.next.store(next_val, std::memory_order_relaxed);
             flush(&tail.next, Invalidate::No);
-#ifdef __aarch64__
             if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-                asm volatile("dc cvac, %0" : : "r"(&tail.next) : "memory");
-                asm volatile("dsb sy" ::: "memory");
+                cache_writeback_inner(&tail.next, sizeof(*&tail.next));
             }
-#endif
 
             CasState<std::optional<SlabIndex<B>>> desired{
                 std::optional<ThreadId>(id), ver,
@@ -536,13 +518,10 @@ struct SlabStackGlobal {
                 // Reuse pid/seg/seg_local to avoid redundant find_process/
                 // find_segment calls inside local(idx).
                 slab_ptr = &slabs.local_slices[pid][seg][SlabIndex<B>(seg_local)];
-#ifdef __aarch64__
                 if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-                    asm volatile("dc civac, %0" : : "r"(&slab_ptr->next) : "memory");
-                    asm volatile("dc civac, %0" : : "r"(&slab_ptr->detached) : "memory");
-                    asm volatile("dsb sy" ::: "memory");
+                    cache_invalidate_inner(&slab_ptr->next, sizeof(*&slab_ptr->next));
+                    cache_invalidate_inner(&slab_ptr->detached, sizeof(*&slab_ptr->detached));
                 }
-#endif
                 uint32_t next = slab_ptr->next.load(std::memory_order_relaxed);
                 std::optional<SlabIndex<B>> new_inner = (next > 0) ?
                     std::optional<SlabIndex<B>>(SlabIndex<B>::unpack(next)) : std::nullopt;

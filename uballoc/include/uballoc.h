@@ -96,7 +96,7 @@ uint32_t uballoc_node_index_local(void);
 uint32_t uballoc_node_index_of(const void *pointer);
 
 /**
- * AR-25: Application-managed cache maintenance — writer side.
+ * Application-managed cache maintenance — writer side.
  *
  * Cleans cache lines covering [pointer, pointer+len) to the Point of
  * Coherency (ARMv8: dc cvac + dsb sy) so a peer reader, after calling
@@ -125,7 +125,7 @@ uint32_t uballoc_node_index_of(const void *pointer);
 bool uballoc_cache_writeback(void *pointer, size_t len);
 
 /**
- * AR-25: Application-managed cache maintenance — reader side.
+ * Application-managed cache maintenance — reader side.
  *
  * Clean+invalidate cache lines covering [pointer, pointer+len) (ARMv8:
  * dc civac + dsb sy) so the next read fetches fresh data from the Point

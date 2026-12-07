@@ -17,7 +17,7 @@ static bool verify(void* p, size_t n, uint8_t v) {
     return true;
 }
 
-// AR-25: use uballoc's cache maintenance API instead of hand-rolled
+// CC: use uballoc's cache maintenance API instead of hand-rolled
 // dc cvac/dc civac. The API includes a safety gate that rejects NC
 // segments (no-op on POSIX, rejected on UBSE NC).
 static void cc_writeback(void* p, size_t n) {

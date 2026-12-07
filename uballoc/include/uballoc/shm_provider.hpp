@@ -321,7 +321,7 @@ struct PosixShmProvider {
     static constexpr size_t min_shm_size = 0;
     static constexpr size_t shm_size_granularity = SIZE_PAGE;
 
-    // AR-24 (d): feature-bit probing. POSIX is single-node (no UBSE fabric),
+    // CC (d): feature-bit probing. POSIX is single-node (no UBSE fabric),
     // so Share(CC)+ is N/A — always false. CC is a no-op on POSIX anyway
     // (equivalence), so the default cc_default_ stays false (NC).
     static bool share_cacheable_supported() { return false; }
@@ -503,7 +503,7 @@ struct PosixShmProvider {
     // (only) node, encoded as provider_slot_id == 0. Any non-zero target is
     // an error the caller maps onto its fallback policy
     // (node_targeted_allocation.md §8).
-    // AR-24: POSIX equivalence — the cc flag is a no-op on the single-node
+    // CC: POSIX equivalence — the cc flag is a no-op on the single-node
     // POSIX provider (cacheability is a UBSE cross-node property). The
     // parameter is accepted for API symmetry with UBShmProvider.
     static Result<ShmHandle> shm_try_create_on(const std::string& name, size_t size,
@@ -518,7 +518,7 @@ struct PosixShmProvider {
         return shm_try_create(name, size);
     }
 
-    // AR-24: POSIX equivalence — cc is a no-op here.
+    // CC: POSIX equivalence — cc is a no-op here.
     static Result<ShmHandle> shm_attach(const std::string& name, bool /*cc*/ = false) {
         LOG_INFO("shm_attach: name=" << name);
         int fd = ::shm_open(name.c_str(), O_RDWR, 0);

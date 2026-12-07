@@ -166,7 +166,7 @@ inline std::atomic<const char*> g_uffd_heap_id{nullptr};
 // the detach with 10700 (OBMM_OP_FAILED) due to an active mmap.
 inline std::atomic<void*> g_uffd_ctor_bs_mmap{nullptr};
 
-// AR-24: CC mode flag — set by try_enable_uffd_locked from config_.cc_default_.
+// CC: CC mode flag — set by try_enable_uffd_locked from config_.cc_default_.
 // Used by uffd handler to decide O_SYNC for metadata/data attaches.
 inline std::atomic<bool> g_uffd_cc_mode{false};
 
@@ -504,7 +504,7 @@ void uffd_handler_thread() {
             std::string name = ShmProviderT::shm_name(
                 std::string(heap_id), fi.k, 0 /*METADATA*/, 0);
 
-            // AR-24: metadata may be CC (Sharing(CC)+ requires CC for
+            // CC: metadata may be CC (Sharing(CC)+ requires CC for
             // cross-node visibility). Read the CC mode flag set by
             // try_enable_uffd_locked.
             bool meta_cc = g_uffd_cc_mode.load(std::memory_order_acquire);
@@ -607,7 +607,7 @@ void uffd_handler_thread() {
             std::string name = ShmProviderT::shm_name(
                 std::string(heap_id), fi.k, 0 /*METADATA*/, 0);
 
-            // AR-24: metadata may be CC (Sharing(CC)+ requires CC for
+            // CC: metadata may be CC (Sharing(CC)+ requires CC for
             // cross-node visibility). Read the CC mode flag set by
             // try_enable_uffd_locked.
             bool meta_cc = g_uffd_cc_mode.load(std::memory_order_acquire);
@@ -670,16 +670,11 @@ void uffd_handler_thread() {
         char* meta_base = reinterpret_cast<char*>(meta_va);
         SharedLayout* layout = reinterpret_cast<SharedLayout*>(meta_base);
 
-#ifdef __aarch64__
-        if (g_uffd_cc_mode.load(std::memory_order_acquire)) {
+        if (g_uffd_cc_mode.load(std::memory_order_relaxed)) {
             const size_t layout_bytes =
                 offsetof(SharedLayout, crc32) + sizeof(uint32_t);
-            for (size_t off = 0; off < layout_bytes; off += SIZE_CACHE_LINE) {
-                asm volatile("dc civac, %0" : : "r"(meta_base + off) : "memory");
-            }
-            asm volatile("dsb sy" ::: "memory");
+            cache_invalidate_inner(meta_base, layout_bytes);
         }
-#endif
         size_t seg_dir_offset;
         switch (fi.bracket) {
             case 0: seg_dir_offset = layout->seg_dir_small_offset; break;
@@ -696,13 +691,9 @@ void uffd_handler_thread() {
         SegmentDirectory* dir = reinterpret_cast<SegmentDirectory*>(
             meta_base + seg_dir_offset);
 
-#ifdef __aarch64__
-        if (g_uffd_cc_mode.load(std::memory_order_acquire)) {
-            void* count_addr = &dir->count;
-            asm volatile("dc civac, %0" : : "r"(count_addr) : "memory");
+        if (g_uffd_cc_mode.load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&dir->count, sizeof(*&dir->count));
         }
-            asm volatile("dsb sy" ::: "memory");
-#endif
         uint32_t dir_count = dir->count.load(std::memory_order_acquire);
         if (fi.s >= static_cast<int>(dir_count)) {
             // Segment doesn't exist yet.
@@ -710,15 +701,9 @@ void uffd_handler_thread() {
             continue;
         }
 
-#ifdef __aarch64__
-        if (g_uffd_cc_mode.load(std::memory_order_acquire)) {
-            char* desc = reinterpret_cast<char*>(&dir->descs[fi.s]);
-            for (size_t off = 0; off < sizeof(SegmentDescriptor); off += 64) {
-                asm volatile("dc civac, %0" : : "r"(desc + off) : "memory");
-            }
+        if (g_uffd_cc_mode.load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&dir->descs[fi.s], sizeof(SegmentDescriptor));
         }
-            asm volatile("dsb sy" ::: "memory");
-#endif
         uint32_t seg_ready = dir->descs[fi.s].ready.load(
             std::memory_order_acquire);
         if (seg_ready != 1) {
@@ -750,7 +735,7 @@ void uffd_handler_thread() {
         }
 
         // Attach the data segment.
-        // AR-24: match the lender's recorded coherence contract.
+        // CC: match the lender's recorded coherence contract.
         bool cc = (dir->descs[fi.s].coherence_flags ==
                    uballoc::SegmentDescriptor::COHERENCE_CC);
         std::string data_name(seg_name);
