@@ -217,7 +217,7 @@ struct UBShmProvider {
         return "ub-" + heap_id + "-registry";
     }
 
-    static Result<ShmHandle> shm_create(const std::string&name, size_t size) {
+    static Result<ShmHandle> shm_create(const std::string&name, size_t size, bool cc = false) {
         uint8_t usr_info[UBS_MEM_MAX_USR_INFO_LEN] = {0};
 
         ubs_topo_node_t *node_list = nullptr;
@@ -245,6 +245,15 @@ struct UBShmProvider {
         provider.node_cnt = 1;
 
         uint64_t flag = UBS_MEM_FLAG_NO_WR_DELAY | UBS_MEM_FLAG_SHM_ANONYMOUS;
+        // AR-24: opt-in cacheable (CC) mapping. OR the daemon flag so the
+        // lender provisions the shm with cacheableFlag=1, and the local
+        // self-map (below) opens WITHOUT O_SYNC. CC is read-mostly; the
+        // application owns cache maintenance (see AR-25). The daemon may
+        // silently ignore the flag on hardware that does not support CC —
+        // the attach path detects this (CC requested but device rejects
+        // non-O_SYNC open) and the caller falls back to NC.
+        bool cc_requested = cc;
+        if (cc) flag |= UBS_MEM_FLAG_CACHEABLE;
 
         ret = ubs_mem_shm_create(name.c_str(), size, usr_info, flag, &region, &provider);
         if (ret == static_cast<int>(UBS_ENGINE_ERR_EXISTED)) {
@@ -258,14 +267,30 @@ struct UBShmProvider {
                 // Can't delete (e.g., error 1024: shm still in use by
                 // daemon from a crashed previous process). Fall back to
                 // attaching to the existing shm.
-                return shm_attach_inner(name, false);
+                return shm_attach_inner(name, false, cc);
             }
         }
         if (ret != 0) {
-            LOG_WARN("ubs_mem_shm_create failed, ret=" << ret);
-            return Error(ErrorKind::ShmOpen, std::error_code(errno, std::system_category()));
+            if (cc) {
+                // AR-24 graceful failure: the daemon rejected the CC flag
+                // (Share(CC)− on this fabric/version). Retry as plain NC
+                // so the caller can record the effective coherence and
+                // continue — read-mostly data still works under NC, just
+                // slower. (AR.md AR-24 Code phase: "degrade to NC + log".)
+                LOG_WARN("AR-24: CC create failed for " << name
+                         << " (ret=" << ret << "), degrading to NC");
+                cc = false;
+                flag = UBS_MEM_FLAG_NO_WR_DELAY | UBS_MEM_FLAG_SHM_ANONYMOUS;
+                ret = ubs_mem_shm_create(name.c_str(), size, usr_info, flag, &region, &provider);
+            }
+            if (ret != 0) {
+                LOG_WARN("ubs_mem_shm_create failed, ret=" << ret);
+                return Error(ErrorKind::ShmOpen, std::error_code(errno, std::system_category()));
+            }
         } else {
-            LOG_INFO("ubs_mem_shm_create success, name=" << name.c_str());
+            LOG_INFO("ubs_mem_shm_create success, name=" << name.c_str()
+                     << " cc=" << (cc ? "yes" : "no")
+                     << (cc_requested && !cc ? " (degraded from CC)" : ""));
         }
 
         // Re-register the no-op log callback after ubs_mem_shm_create.
@@ -274,11 +299,11 @@ struct UBShmProvider {
         // process initializes the runtime and overwrites the callback).
         reregister_log_callback();
 
-        return shm_attach_inner(name, false);
+        return shm_attach_inner(name, false, cc);
     }
 
     static Result<ShmHandle> shm_try_create(const std::string& name, size_t size) {
-        return shm_try_create_on(name, size, 0);
+        return shm_try_create_on(name, size, 0, false);
     }
 
     // Create a shm whose physical backing (the UBSE "provider"/lender node)
@@ -292,11 +317,20 @@ struct UBShmProvider {
     // export_node becomes the provider node, so that node's processes
     // attach as cacheable self-maps while everyone else — including this
     // creator, when creator != provider — attaches as an NC cross-node
-    // borrower. Never combine this with UBS_MEM_FLAG_CACHEABLE; the
-    // location-based coherence rules are the contract (see
-    // node_targeted_allocation.md §2).
+    // borrower. The location-based coherence rules are the contract (see
+    // node_targeted_allocation.md §2). AR-24 adds an explicit opt-out of
+    // that contract: pass cc=true to OR UBS_MEM_FLAG_CACHEABLE, which asks
+    // the daemon for a cacheable (CC) backing and lets cross-node
+    // borrowers open WITHOUT O_SYNC (the "borrower must O_SYNC" rule holds
+    // for NC and is intended to invert for CC — semantics need HW
+    // verification per AR-24 Campaign phase). If the daemon rejects the
+    // CC flag the create falls back to plain NC and logs a warning; the
+    // caller records the EFFECTIVE coherence in the SegmentDescriptor so
+    // borrowers always match the real backing.
     static Result<ShmHandle> shm_try_create_on(const std::string& name, size_t size,
-                                               uint32_t provider_slot_id) {
+                                               uint32_t provider_slot_id, bool cc = false,
+                                               bool* cc_effective = nullptr) {
+        if (cc_effective) *cc_effective = cc;  // default: requested == effective
         uint8_t usr_info[UBS_MEM_MAX_USR_INFO_LEN] = {0};
 
         ubs_topo_node_t *node_list = nullptr;
@@ -323,10 +357,29 @@ struct UBShmProvider {
         provider.node_cnt = 1;
 
         uint64_t flag = UBS_MEM_FLAG_NO_WR_DELAY | UBS_MEM_FLAG_SHM_ANONYMOUS;
+        // AR-24: opt-in cacheable mapping (read-mostly shared data).
+        if (cc) flag |= UBS_MEM_FLAG_CACHEABLE;
 
         ret = ubs_mem_shm_create(name.c_str(), size, usr_info, flag, &region, &provider);
         if (ret == static_cast<int>(UBS_ENGINE_ERR_EXISTED)) {
             return Error(ErrorKind::ShmExists);
+        }
+        if (ret != 0 && cc) {
+            // AR-24 graceful failure: daemon rejected the CC flag (Share(CC)−
+            // on this fabric/version). Retry as plain NC so the caller can
+            // record the effective coherence and continue (read-mostly data
+            // still works under NC, just slower). (AR.md AR-24 Code phase:
+            // "degrade to NC + log".)
+            LOG_WARN("AR-24: CC create failed for " << name
+                     << " (ret=" << ret << " provider_slot=" << provider_slot_id
+                     << "), degrading to NC");
+            cc = false;
+            if (cc_effective) *cc_effective = false;
+            flag = UBS_MEM_FLAG_NO_WR_DELAY | UBS_MEM_FLAG_SHM_ANONYMOUS;
+            ret = ubs_mem_shm_create(name.c_str(), size, usr_info, flag, &region, &provider);
+            if (ret == static_cast<int>(UBS_ENGINE_ERR_EXISTED)) {
+                return Error(ErrorKind::ShmExists);
+            }
         }
         if (ret != 0) {
             LOG_WARN("ubs_mem_shm_create failed, ret=" << ret
@@ -345,10 +398,13 @@ struct UBShmProvider {
         // succeeding inside shm_attach_inner (that call is best-effort and
         // silent on failure; relying on it for local correctness would
         // regress if it ever returns an error post-create).
-        return shm_attach_inner(name, provider_slot_id != 0);
+        // AR-24: a CC segment opens WITHOUT O_SYNC regardless of
+        // self/cross (the "cross-node borrower must O_SYNC" rule inverts
+        // for CC — see AR-24 Campaign phase for HW verification).
+        return shm_attach_inner(name, !cc && provider_slot_id != 0, cc);
     }
 
-    static Result<ShmHandle> shm_attach_inner(const std::string& name, bool nc) {
+    static Result<ShmHandle> shm_attach_inner(const std::string& name, bool nc, bool cc = false) {
         ubs_mem_shm_desc_t *shm_descs = nullptr;
 
         int ret = ubs_mem_shm_attach(name.c_str(), nullptr, 0666, &shm_descs);
@@ -403,6 +459,14 @@ struct UBShmProvider {
             nc = false;
         }
 
+        // AR-24: CC segments open WITHOUT O_SYNC regardless of self/cross.
+        // The "cross-node borrower must O_SYNC" rule holds for NC and is
+        // intended to invert for CC (semantics need HW verification per
+        // AR-24 Campaign phase). For the Code phase, CC is feature-gated
+        // and degrades to NC + log on open failure below (graceful failure
+        // per AR.md AR-24 Code phase).
+        if (cc) nc = false;
+
         // Re-register the no-op log callback after ubs_mem_shm_attach.
         // Defensive: attach may reset the callback on some UBSE versions
         // (same as ubs_mem_shm_create — see reregister_log_callback()).
@@ -439,6 +503,17 @@ struct UBShmProvider {
         if (nc)
             flags |= O_SYNC;
         int fd = open(device_path, flags);
+        if (fd == -1 && cc && (errno == EPERM || errno == EINVAL)) {
+            // AR-24 graceful failure: daemon rejected a CC (non-O_SYNC)
+            // cross-node open — fabric/version does not support cacheable
+            // attaches for this shm. Retry with O_SYNC (NC) and log.
+            // (AR.md AR-24 Code phase: "degrade to NC + log".)
+            LOG_WARN("AR-24: CC attach open failed for " << name
+                     << " (" << strerror(errno) << "), retrying with O_SYNC (NC)");
+            nc = true;
+            flags = O_RDWR | O_SYNC;
+            fd = open(device_path, flags);
+        }
         if (fd == -1) {
             LOG_WARN("Failed to open device " << device_path
                      << " flags=O_RDWR" << (nc ? "|O_SYNC" : "")
@@ -451,8 +526,11 @@ struct UBShmProvider {
         return handle;
     }
 
-    static Result<ShmHandle> shm_attach(const std::string& name) {
-        return shm_attach_inner(name, true);
+    // AR-24: attach with an explicit coherence request. cc=true asks for a
+    // cacheable (non-O_SYNC) open — used by borrowers matching a CC segment
+    // descriptor. The default cc=false reproduces the historical NC path.
+    static Result<ShmHandle> shm_attach(const std::string& name, bool cc = false) {
+        return shm_attach_inner(name, !cc, cc);
     }
 
     static void shm_unlink(const std::string& name) {

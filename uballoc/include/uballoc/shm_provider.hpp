@@ -458,7 +458,7 @@ struct PosixShmProvider {
         return "/" + heap_id + "-registry";
     }
 
-    static Result<ShmHandle> shm_create(const std::string& name, size_t size) {
+    static Result<ShmHandle> shm_create(const std::string& name, size_t size, bool /*cc*/ = false) {
         LOG_INFO("shm_create: name=" << name << " size=" << size);
         int fd = ::shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0666);
         if (fd < 0) {
@@ -498,8 +498,13 @@ struct PosixShmProvider {
     // (only) node, encoded as provider_slot_id == 0. Any non-zero target is
     // an error the caller maps onto its fallback policy
     // (node_targeted_allocation.md §8).
+    // AR-24: POSIX equivalence — the cc flag is a no-op on the single-node
+    // POSIX provider (cacheability is a UBSE cross-node property). The
+    // parameter is accepted for API symmetry with UBShmProvider.
     static Result<ShmHandle> shm_try_create_on(const std::string& name, size_t size,
-                                               uint32_t provider_slot_id) {
+                                               uint32_t provider_slot_id, bool /*cc*/ = false,
+                                               bool* cc_effective = nullptr) {
+        if (cc_effective) *cc_effective = false;  // POSIX: always NC (no-op)
         if (provider_slot_id != 0) {
             LOG_WARN("shm_try_create_on: node-targeted create (slot=" << provider_slot_id
                      << ") not supported on the single-node POSIX provider");
@@ -508,7 +513,8 @@ struct PosixShmProvider {
         return shm_try_create(name, size);
     }
 
-    static Result<ShmHandle> shm_attach(const std::string& name) {
+    // AR-24: POSIX equivalence — cc is a no-op here.
+    static Result<ShmHandle> shm_attach(const std::string& name, bool /*cc*/ = false) {
         LOG_INFO("shm_attach: name=" << name);
         int fd = ::shm_open(name.c_str(), O_RDWR, 0);
         if (fd < 0) {

@@ -254,6 +254,29 @@ public:
             config.slab_count_large[k] = 0;
             config.huge_slots[k] = 0;
         }
+        // AR-24: heap-level coherence switch. P0 reads UBALLOC_COHERENCE
+        // and broadcasts via config.cc_default_ so every rank agrees on
+        // the coherence contract for new data segments (heap-wide uniform
+        // — the v1 granularity per AR.md AR-24 (c)). Metadata segments
+        // always stay NC. Any non-"cc" value (including unset) leaves the
+        // historical NC default; an unrecognized value is warned but NOT
+        // fatal — NC is the safe default.
+        const char* coh_env = std::getenv("UBALLOC_COHERENCE");
+        if (coh_env && *coh_env) {
+            std::string coh(coh_env);
+            if (coh == "cc") {
+                config.cc_default_ = true;
+                LOG_INFO("AR-24: UBALLOC_COHERENCE=cc — new segments "
+                         "(metadata + data + registry) will be created cacheable (CC). "
+                         "Read-mostly contract applies (see AR-25).");
+            } else if (coh == "nc" || coh == "NC") {
+                config.cc_default_ = false;
+            } else {
+                LOG_WARN("AR-24: UBALLOC_COHERENCE='" << coh
+                         << "' unrecognized (expected 'cc' or 'nc'), "
+                         << "defaulting to NC");
+            }
+        }
 
         typename BackendT::VALayout va_layout = BackendT::VALayout::compute(
             config, BackendT::ShmProvider::min_shm_size, va_base);
@@ -275,6 +298,7 @@ public:
         backend_.rank_ = rank;
         backend_.total_processes_ = static_cast<int>(MAX_PROCESSES);
         backend_.config_ = config;
+        cc_mode_enabled().store(config.cc_default_, std::memory_order_release);
         backend_.va_layout_ = va_layout;
 
         // Enable uffd BEFORE creating any device-backed mappings in the VA
@@ -286,6 +310,11 @@ public:
         // When the bootstrap doesn't exist yet (fresh HEAP_ID), the
         // constructor defers and try_enable_uffd_locked() must run here,
         // before any segments are created.
+        // AR-24: set CC mode for uffd handler (metadata attaches use CC
+        // when cc_default_ is true — Sharing(CC)+ requires CC for all
+        // shm including metadata, or cross-node reads get stale data).
+        extern std::atomic<bool> g_uffd_cc_mode;
+        g_uffd_cc_mode.store(config.cc_default_, std::memory_order_release);
         try_enable_uffd_locked();
 
         auto create_res = backend_.create_own_regions(
@@ -333,12 +362,22 @@ public:
             layout->crc32 = layout->compute_checksum();
 
             layout->ready_flag.store(1, std::memory_order_release);
-            // Flush the entire SharedLayout (not just magic) to ensure
-            // all offset fields + crc32 + ready_flag are visible to UBSE
-            // non-coherent device memory readers. flush() iterates in
-            // cache-line increments, covering the full struct.
             flush(layout, Invalidate::No);
             fence();
+#ifdef __aarch64__
+            // CC mode: always do explicit dc cvac + dsb sy on SharedLayout
+            // regardless of UBALLOC_RECOVER_FLUSH. Without this, cross-node
+            // readers (uffd handler, wire_up_process) read stale SharedLayout
+            // fields (seg_dir offsets = 0 → seg_dir_offset_zero crash).
+            {
+                size_t layout_size = offsetof(SharedLayout, crc32) + sizeof(uint32_t);
+                char* p = reinterpret_cast<char*>(layout);
+                for (size_t off = 0; off < layout_size; off += 64) {
+                    asm volatile("dc cvac, %0" : : "r"(p + off) : "memory");
+                }
+                asm volatile("dsb sy" ::: "memory");
+            }
+#endif
         }
 
         backend_.set_slot_ready(rank, own_sl.total_size);
@@ -354,7 +393,8 @@ public:
             auto res = backend_.attach_and_map_remote_region(
                 0, BackendT::METADATA, p0_sl.total_size,
                 reinterpret_cast<void*>(va_layout.metadata_va[0]), 0,
-                &backend_.metadata_handles_[0]);
+                &backend_.metadata_handles_[0],
+                backend_.config_.cc_default_);
             if (is_err(res)) {
                 LOG_WARN("init: failed to attach P0 metadata");
                 return;
@@ -2101,10 +2141,23 @@ public:
             }
             backend_.bootstrap_block_->registry_max_type_id.store(
                 cap, std::memory_order_release);
+#ifdef __aarch64__
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                void* addr = &backend_.bootstrap_block_->registry_max_type_id;
+                asm volatile("dc cvac, %0" : : "r"(addr) : "memory");
+                asm volatile("dsb sy" ::: "memory");
+            }
+#endif
         }
 
         uint64_t cap = 0;
         for (int i = 0; i < 30000; ++i) {
+#ifdef __aarch64__
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                void* addr = &backend_.bootstrap_block_->registry_max_type_id;
+                asm volatile("dc civac, %0" : : "r"(addr) : "memory");
+            }
+#endif
             cap = backend_.bootstrap_block_->registry_max_type_id.load(
                 std::memory_order_acquire);
             if (cap > 0) break;
@@ -2214,14 +2267,35 @@ public:
                 registry_chunks_[0].mapping);
             backend_.bootstrap_block_->registry_ready.store(
                 1, std::memory_order_release);
+#ifdef __aarch64__
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                void* ready_addr = &backend_.bootstrap_block_->registry_ready;
+                void* cap_addr = &backend_.bootstrap_block_->registry_max_type_id;
+                asm volatile("dc cvac, %0" : : "r"(ready_addr) : "memory");
+                asm volatile("dc cvac, %0" : : "r"(cap_addr) : "memory");
+                asm volatile("dsb sy" ::: "memory");
+            }
+#endif
             LOG_INFO("init_published_registry: P0 created, capacity=" << cap
                      << " chunks=" << registry_chunk_count_);
         } else {
             for (int i = 0; i < 30000; ++i) {
+#ifdef __aarch64__
+                if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                    void* ready_addr = &backend_.bootstrap_block_->registry_ready;
+                    asm volatile("dc civac, %0" : : "r"(ready_addr) : "memory");
+                }
+#endif
                 if (backend_.bootstrap_block_->registry_ready.load(
                         std::memory_order_acquire) == 1) break;
                 ::usleep(1000);
             }
+#ifdef __aarch64__
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                void* ready_addr = &backend_.bootstrap_block_->registry_ready;
+                asm volatile("dc civac, %0" : : "r"(ready_addr) : "memory");
+            }
+#endif
             if (backend_.bootstrap_block_->registry_ready.load(
                     std::memory_order_acquire) != 1) {
                 LOG_ERROR("init_published_registry: P0 registry not ready");
@@ -2336,6 +2410,15 @@ public:
         registry_entries_[type_id].size.store(size, std::memory_order_relaxed);
         registry_entries_[type_id].meta.store(
             claimed | PUBLISHED_ACTIVE_BIT, std::memory_order_release);
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            void* meta_addr = &registry_entries_[type_id].meta;
+            void* size_addr = &registry_entries_[type_id].size;
+            asm volatile("dc cvac, %0" : : "r"(meta_addr) : "memory");
+            asm volatile("dc cvac, %0" : : "r"(size_addr) : "memory");
+            asm volatile("dsb sy" ::: "memory");
+        }
+#endif
 
         return static_cast<int>(type_id);
     }
@@ -2437,6 +2520,14 @@ public:
         if (!initialized_ || !registry_entries_) return result;
         if (type_id >= registry_max_type_id_) return result;
 
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            void* meta_addr = &registry_entries_[type_id].meta;
+            void* size_addr = &registry_entries_[type_id].size;
+            asm volatile("dc civac, %0" : : "r"(meta_addr) : "memory");
+            asm volatile("dc civac, %0" : : "r"(size_addr) : "memory");
+        }
+#endif
         uint64_t m = registry_entries_[type_id].meta.load(
             std::memory_order_acquire);
         if (!(m & PUBLISHED_ACTIVE_BIT)) {

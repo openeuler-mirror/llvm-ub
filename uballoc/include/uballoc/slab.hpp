@@ -326,6 +326,12 @@ public:
         while (head_) {
             SlabIndex<B> h = *head_;
             SlabLocal<B>& l = slabs.local(h);
+#ifdef __aarch64__
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                asm volatile("dc civac, %0" : : "r"(&l.detached) : "memory");
+                asm volatile("dc civac, %0" : : "r"(&l.next) : "memory");
+            }
+#endif
             if (l.detached.load(std::memory_order_relaxed) != 0) {
                 uint32_t next = l.next.load(std::memory_order_relaxed);
                 head_ = (next > 0) ? std::optional<SlabIndex<B>>(SlabIndex<B>::unpack(next)) : std::nullopt;
@@ -333,7 +339,7 @@ public:
                 len_--;
                 continue;
             }
-            uint32_t next = slabs.local(h).next.load(std::memory_order_relaxed);
+            uint32_t next = l.next.load(std::memory_order_relaxed);
             head_ = (next > 0) ? std::optional<SlabIndex<B>>(SlabIndex<B>::unpack(next)) : std::nullopt;
             flush(&head_, Invalidate::No);
             len_--;
@@ -344,8 +350,19 @@ public:
 
     void push(Slab<B>& slabs, SlabIndex<B> idx) {
         SlabLocal<B>& l = slabs.local(idx);
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            asm volatile("dc civac, %0" : : "r"(&l.next) : "memory");
+        }
+#endif
         l.next.store(head_ ? head_->internal() : 0, std::memory_order_relaxed);
         flush(&l.next, Invalidate::No);
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            asm volatile("dc cvac, %0" : : "r"(&l.next) : "memory");
+            asm volatile("dsb sy" ::: "memory");
+        }
+#endif
         fence();
         head_ = idx;
         flush(&head_, Invalidate::No);
@@ -414,8 +431,20 @@ struct SlabStackGlobal {
 
             // Side effect: link tail's next to old head
             uint32_t next_val = old_state.inner ? old_state.inner->internal() : 0;
-            slabs.local(tail_idx).next.store(next_val, std::memory_order_relaxed);
-            flush(&slabs.local(tail_idx).next, Invalidate::No);
+            SlabLocal<B>& tail = slabs.local(tail_idx);
+#ifdef __aarch64__
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                asm volatile("dc civac, %0" : : "r"(&tail.next) : "memory");
+            }
+#endif
+            tail.next.store(next_val, std::memory_order_relaxed);
+            flush(&tail.next, Invalidate::No);
+#ifdef __aarch64__
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                asm volatile("dc cvac, %0" : : "r"(&tail.next) : "memory");
+                asm volatile("dsb sy" ::: "memory");
+            }
+#endif
 
             CasState<std::optional<SlabIndex<B>>> desired{
                 std::optional<ThreadId>(id), ver,

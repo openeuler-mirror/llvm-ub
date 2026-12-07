@@ -26,13 +26,17 @@ inline size_t align_up(size_t val, size_t align) {
 
 struct SharedLayout {
     static constexpr uint64_t MAGIC = 0x55BA110C00001ULL;
+    // Bumped 11→12 by AR-24: coherence_flags field added to
+    // SegmentDescriptor, changing the binary layout and CRC span.
+    // Mixed-version processes on the same heap would misread segment
+    // coherence metadata (and fail the CRC check on every segment).
     // Bumped 10→11 by AR-20: published registry chunked (128 MiB chunks;
     // chunk 0 keeps {heap}-registry name, chunks 1..N get -N suffix).
     // Direct-index arithmetic unchanged; only shm creation/mapping differs.
     // Bumped 9→10 by AR-19: provider_node field added to SegmentDescriptor,
     // changing the binary layout and CRC span. Mixed-version processes
     // on the same heap would misread segment metadata.
-    static constexpr uint32_t LAYOUT_VERSION = 11;
+    static constexpr uint32_t LAYOUT_VERSION = 12;
 
     uint64_t magic;
     uint32_t layout_version;

@@ -17,6 +17,31 @@ static bool verify(void* p, size_t n, uint8_t v) {
     return true;
 }
 
+static bool cc_mode() {
+    const char* env = std::getenv("UBALLOC_COHERENCE");
+    return env && std::string(env) == "cc";
+}
+
+static void cc_writeback(void* p, size_t n) {
+#ifdef __aarch64__
+    if (!cc_mode()) return;
+    char* addr = static_cast<char*>(p);
+    for (size_t off = 0; off < n; off += 64)
+        asm volatile("dc cvac, %0" : : "r"(addr + off) : "memory");
+    asm volatile("dsb sy" ::: "memory");
+#endif
+}
+
+static void cc_invalidate(void* p, size_t n) {
+#ifdef __aarch64__
+    if (!cc_mode()) return;
+    char* addr = static_cast<char*>(p);
+    for (size_t off = 0; off < n; off += 64)
+        asm volatile("dc civac, %0" : : "r"(addr + off) : "memory");
+    asm volatile("dsb sy" ::: "memory");
+#endif
+}
+
 static void section(const char* title) {
     std::cout << "\n---------- " << title << " ----------" << std::endl;
 }
@@ -106,6 +131,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     fill(pub, SZ_S, pat);
+    cc_writeback(pub, SZ_S);
     std::cout << "  Allocated+published: ptr=" << pub << " size=" << SZ_S << "B" << std::endl;
 
     std::cout << "Waiting for peer's type " << peer_type << " (up to 30s)..." << std::endl;
@@ -115,7 +141,9 @@ int main(int argc, char** argv) {
         std::cout << "Found peer block: owner=P" << peer.owner_process
                   << " ptr=" << peer.address << " size=" << peer.size << "B" << std::endl;
         std::cout << "Verifying peer data (pattern=0x" << std::hex << (int)pp
-                  << std::dec << "): " << (verify(peer.address, peer.size, pp) ? "OK" : "FAIL")
+                  << std::dec << "): ";
+        cc_invalidate(peer.address, peer.size);
+        std::cout << (verify(peer.address, peer.size, pp) ? "OK" : "FAIL")
                   << std::endl;
     } else {
         std::cerr << "Peer type " << peer_type << " not found within timeout" << std::endl;
@@ -131,6 +159,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         fill(rem, SZ_S, 0xC0);
+        cc_writeback(rem, SZ_S);
         std::cout << "  Allocated+published remote-free block (type=" << TYPE_REMOTE
                   << " ptr=" << rem << " size=" << SZ_S << "B pattern=0xC0)" << std::endl;
         std::cout << "  Waiting for P1 to free it..." << std::endl;
@@ -141,6 +170,7 @@ int main(int argc, char** argv) {
         if (rem.owner_process >= 0) {
             std::cout << "  Found remote block: owner=P" << rem.owner_process
                       << " ptr=" << rem.address << std::endl;
+            cc_invalidate(rem.address, SZ_S);
             bool v = verify(rem.address, SZ_S, 0xC0);
             std::cout << "  Verify pattern 0xC0: " << (v ? "OK" : "FAIL") << std::endl;
             std::cout << "  Freeing remote block..." << std::endl;
@@ -224,6 +254,8 @@ int main(int argc, char** argv) {
         sb->size = 64;
         sb->generation = 0;
         fill(sb->data, 64, 0xD0);
+        cc_writeback(sb->data, 64);
+        cc_writeback(sb, sizeof(SharedBuffer));
         std::cout << "  P0: published SharedBuffer at " << sb
                   << " (gen=0 size=64 data=" << sb->data << ")" << std::endl;
 
@@ -235,7 +267,9 @@ int main(int argc, char** argv) {
         sb->size = 256;
         sb->generation++;
         fill(sb->data, 256, 0xD1);
+        cc_writeback(sb->data, 256);
         sb->mutex.unlock();
+        cc_writeback(sb, sizeof(SharedBuffer));
         std::cout << "  P0: realloc done (gen=" << sb->generation
                   << " data=" << sb->data << ")" << std::endl;
 
@@ -259,17 +293,20 @@ int main(int argc, char** argv) {
             std::cout << "  P1: found SharedBuffer at " << sb << std::endl;
 
             // First read under spinlock (expecting gen=0)
+            cc_invalidate(sb, sizeof(SharedBuffer));
             sb->mutex.lock();
             void* data = sb->data;
             size_t size = sb->size;
             uint64_t gen = sb->generation;
             sb->mutex.unlock();
+            cc_invalidate(data, size);
             bool ok = verify(data, size, 0xD0);
             std::cout << "  P1: read gen=" << gen << " size=" << size
                       << " data=" << data << " verify(0xD0)=" << (ok ? "OK" : "FAIL") << std::endl;
 
             // Poll generation until P0's realloc bumps it
             for (int i = 0; i < 50; ++i) {
+                cc_invalidate(sb, sizeof(SharedBuffer));
                 sb->mutex.lock();
                 uint64_t g = sb->generation;
                 sb->mutex.unlock();
@@ -286,11 +323,13 @@ int main(int argc, char** argv) {
             uballoc::lookup_by_type(TYPE_SHARED_BUF);
 
             // Re-read under spinlock (expecting gen=1 with new data)
+            cc_invalidate(sb, sizeof(SharedBuffer));
             sb->mutex.lock();
             data = sb->data;
             size = sb->size;
             gen = sb->generation;
             sb->mutex.unlock();
+            cc_invalidate(data, size);
             ok = verify(data, size, 0xD1);
             std::cout << "  P1: re-read gen=" << gen << " size=" << size
                       << " data=" << data << " verify(0xD1)=" << (ok ? "OK" : "FAIL") << std::endl;

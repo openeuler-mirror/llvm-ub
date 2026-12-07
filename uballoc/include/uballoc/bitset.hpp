@@ -99,23 +99,45 @@ struct BitSet {
     void set(Bit bit) {
         size_t row = bit.row;
         size_t col = bit.col;
-        
+
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            asm volatile("dc civac, %0" : : "r"(&dense[row]) : "memory");
+        }
+#endif
         assert((dense[row] & (1ULL << col)) == 0);
         dense[row] |= (1ULL << col);
         flush(&dense[row], Invalidate::No);
-        
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            asm volatile("dc cvac, %0" : : "r"(&dense[row]) : "memory");
+            asm volatile("dsb sy" ::: "memory");
+        }
+#endif
+
         count++;
         sparse |= (1ULL << row);
     }
-    
+
     void unset(Bit bit) {
         size_t row = bit.row;
         size_t col = bit.col;
-        
+
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            asm volatile("dc civac, %0" : : "r"(&dense[row]) : "memory");
+        }
+#endif
         assert((dense[row] & (1ULL << col)) != 0);
         dense[row] &= ~(1ULL << col);
         flush(&dense[row], Invalidate::No);
-        
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            asm volatile("dc cvac, %0" : : "r"(&dense[row]) : "memory");
+            asm volatile("dsb sy" ::: "memory");
+        }
+#endif
+
         count--;
         if (dense[row] == 0) {
             sparse &= ~(1ULL << row);
