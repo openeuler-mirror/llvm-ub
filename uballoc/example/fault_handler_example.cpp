@@ -89,8 +89,8 @@ int main(int argc, char** argv) {
         block_a->rank = 0;
         block_a->block_b_addr = 0;
         std::snprintf(block_a->message, sizeof(block_a->message), "Hello from P0");
-        uballoc::cache_writeback(block_a, sizeof(DataBlock));
         block_a->ready.store(1, std::memory_order_release);
+        uballoc::cache_writeback(block_a, sizeof(DataBlock));
 
         std::cout << "  P0: allocated+published block A at " << block_a << std::endl;
 
@@ -119,8 +119,8 @@ int main(int argc, char** argv) {
 
         block_a->block_b_addr = static_cast<uint64_t>(
             reinterpret_cast<uintptr_t>(block_b));
-        uballoc::cache_writeback(block_a, sizeof(DataBlock));
         block_a->ready.store(3, std::memory_order_release);
+        uballoc::cache_writeback(block_a, sizeof(DataBlock));
 
         // Wait for P1 to finish.
         while (true) {
@@ -166,8 +166,8 @@ int main(int argc, char** argv) {
     std::cout << "  P1: block A verified (eager attach OK)" << std::endl;
 
     // Signal P0 to allocate block B.
-    uballoc::cache_writeback(peer, sizeof(DataBlock));
     peer->ready.store(2, std::memory_order_release);
+    uballoc::cache_writeback(peer, sizeof(DataBlock));
 
     // Wait for P0 to allocate block B and store its address.
     while (true) {
@@ -237,8 +237,8 @@ int main(int argc, char** argv) {
               << std::endl;
 
     // Signal P0 that we're done.
-    uballoc::cache_writeback(peer, sizeof(DataBlock));
     peer->ready.store(4, std::memory_order_release);
+    uballoc::cache_writeback(peer, sizeof(DataBlock));
 
     std::cout << "  P1: test passed — uffd lazy-attached a remote segment on demand"
               << std::endl;

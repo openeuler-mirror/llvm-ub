@@ -85,8 +85,8 @@ int main(int argc, char** argv) {
         block->rank = 0;
         block->timestamp = static_cast<uint64_t>(::time(nullptr));
         std::snprintf(block->message, sizeof(block->message), "Hello from P0");
-        uballoc::cache_writeback(block, sizeof(DataBlock));
         block->ready.store(1, std::memory_order_release);
+        uballoc::cache_writeback(block, sizeof(DataBlock));
 
         std::cout << "  P0: allocated+published at " << block << std::endl;
 
@@ -138,8 +138,8 @@ int main(int argc, char** argv) {
 
     // Signal P0 that we're done.
     std::snprintf(peer->message, sizeof(peer->message), "Done from P1");
-    uballoc::cache_writeback(peer, sizeof(DataBlock));
     peer->ready.store(2, std::memory_order_release);
+    uballoc::cache_writeback(peer, sizeof(DataBlock));
 
     std::cout << "  P1: test passed — uffd handler coexists with eager attach" << std::endl;
 

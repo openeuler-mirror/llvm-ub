@@ -267,11 +267,16 @@ public:
         //   UBALLOC_COHERENCE=nc  → force NC (override a Sharing(CC)+ probe)
         //   unset                 → use the probed default
         //
-        // P0 broadcasts the resolved cc_default_ via config so every rank
-        // agrees on the coherence contract for new segments (heap-wide
-        // uniform — the v1 granularity per AR.md AR-24 (c)). Metadata
-        // segments follow cc_default_ (see create_own_regions); on
-        // Sharing(CC)+ fabrics a NC (O_SYNC) open is rejected by the device
+        // Each rank resolves cc_default_ independently (env + ub_feature probe).
+        // There is no shared-memory broadcast — config is a per-rank local struct.
+        // Consistency across ranks relies on: (1) all nodes in a cluster have the
+        // same ub_feature (same fabric model), and (2) UBALLOC_COHERENCE env is
+        // set uniformly by the deployment (or unset everywhere, relying on the
+        // probe). Mismatched settings across ranks produce mixed CC/NC segments,
+        // which the device-driver open() layer rejects (EPERM/EINVAL on NC open
+        // of a CC segment, or vice versa) — a fail-loud guard rather than silent
+        // corruption. Metadata segments follow cc_default_ (see create_own_regions);
+        // on Sharing(CC)+ fabrics a NC (O_SYNC) open is rejected by the device
         // driver, so metadata must be CC to allow cross-node attach.
         {
             const char* coh_env = std::getenv("UBALLOC_COHERENCE");
@@ -2118,9 +2123,13 @@ public:
     // AR-25 (a)+(b): application-managed cache maintenance — writer side.
     // Cleans cache lines covering [ptr, ptr+len) to Point of Coherency
     // (dc cvac + dsb sy) so a peer reader (after its own invalidate) observes
-    // the writes. SAFETY GATE: the segment backing `ptr` MUST be CC —
+    // the writes. PROTOCOL: call AFTER the release store (write data → store
+    // flag → cache_writeback), matching the library's internal order — so the
+    // freshly-stored flag is flushed to PoC along with the payload. Calling
+    // writeback before the store leaves the store dirty in cache, invisible
+    // to the peer. SAFETY GATE: the segment backing `ptr` MUST be CC —
     // calling this on an NC segment is rejected (returns false) because NC
-    // segments are strongly consistent and implicit cache maintenance is
+    // segments are strongly consistent and explicit cache maintenance is
     // unnecessary AND unsafe (the node-killer lesson: flushing NC lines can
     // corrupt peer state). The explicit API is the only sanctioned path.
     // Returns true on success, false if rejected (NC/foreign ptr/not init).
@@ -2129,15 +2138,23 @@ public:
         if (!initialized_) return false;
         uint32_t coh = segment_coherence_of(ptr);
         if (coh == UINT32_MAX) {
-            LOG_WARN("AR-25 cache_writeback: ptr=" << ptr
-                     << " not a known uballoc allocation (or metadata unavailable) — rejected");
+            static thread_local uint64_t reject_count = 0;
+            if ((++reject_count & 0x3FF) == 1) {
+                LOG_WARN("AR-25 cache_writeback: ptr=" << ptr
+                         << " not a known uballoc allocation (or metadata unavailable) — rejected"
+                         << " (suppressed " << (reject_count - 1) << " duplicate warnings)");
+            }
             return false;
         }
         if (coh != SegmentDescriptor::COHERENCE_CC) {
-            LOG_WARN("AR-25 cache_writeback: ptr=" << ptr
-                     << " is on an NC segment (coherence_flags=" << coh
-                     << ") — rejected (NC is strongly consistent; explicit"
-                     << " maintenance is unsafe and unnecessary per AR-25 (b))");
+            static thread_local uint64_t reject_count = 0;
+            if ((++reject_count & 0x3FF) == 1) {
+                LOG_WARN("AR-25 cache_writeback: ptr=" << ptr
+                         << " is on an NC segment (coherence_flags=" << coh
+                         << ") — rejected (NC is strongly consistent; explicit"
+                         << " maintenance is unsafe and unnecessary per AR-25 (b))"
+                         << " (suppressed " << (reject_count - 1) << " duplicate warnings)");
+            }
             return false;
         }
         cache_writeback_inner(ptr, len);
@@ -2145,23 +2162,35 @@ public:
     }
 
     // AR-25 (a)+(b): application-managed cache maintenance — reader side.
-    // Invalidates cache lines covering [ptr, ptr+len) (dc ivac + dsb sy) so
-    // the next read fetches fresh data from the Point of Coherency. SAFETY
-    // GATE: same as cache_writeback — CC segments only, NC rejected.
+    // Clean+invalidate cache lines covering [ptr, ptr+len) (dc civac + dsb sy)
+    // so the next read fetches fresh data from the Point of Coherency. The
+    // caller MUST NOT have written to [ptr, ptr+len) (or any byte sharing a
+    // 64B cache line with it) since the last cache_writeback — dc civac first
+    // cleans dirty lines to PoC, which would clobber a peer's published data
+    // with the caller's stale dirty copy ("lost update"). SAFETY GATE: same
+    // as cache_writeback — CC segments only, NC rejected.
     bool cache_invalidate(void* ptr, size_t len) {
         if (!ptr || len == 0) return false;
         if (!initialized_) return false;
         uint32_t coh = segment_coherence_of(ptr);
         if (coh == UINT32_MAX) {
-            LOG_WARN("AR-25 cache_invalidate: ptr=" << ptr
-                     << " not a known uballoc allocation (or metadata unavailable) — rejected");
+            static thread_local uint64_t reject_count = 0;
+            if ((++reject_count & 0x3FF) == 1) {
+                LOG_WARN("AR-25 cache_invalidate: ptr=" << ptr
+                         << " not a known uballoc allocation (or metadata unavailable) — rejected"
+                         << " (suppressed " << (reject_count - 1) << " duplicate warnings)");
+            }
             return false;
         }
         if (coh != SegmentDescriptor::COHERENCE_CC) {
-            LOG_WARN("AR-25 cache_invalidate: ptr=" << ptr
-                     << " is on an NC segment (coherence_flags=" << coh
-                     << ") — rejected (NC is strongly consistent; explicit"
-                     << " maintenance is unsafe and unnecessary per AR-25 (b))");
+            static thread_local uint64_t reject_count = 0;
+            if ((++reject_count & 0x3FF) == 1) {
+                LOG_WARN("AR-25 cache_invalidate: ptr=" << ptr
+                         << " is on an NC segment (coherence_flags=" << coh
+                         << ") — rejected (NC is strongly consistent; explicit"
+                         << " maintenance is unsafe and unnecessary per AR-25 (b))"
+                         << " (suppressed " << (reject_count - 1) << " duplicate warnings)");
+            }
             return false;
         }
         cache_invalidate_inner(ptr, len);
@@ -2916,8 +2945,9 @@ inline uint32_t node_index_of(const void* ptr) {
 
 // AR-25: application-managed cache maintenance API. See GlobalAllocator
 // members for the full contract. Writer side cleans (dc cvac + dsb sy),
-// reader side invalidates (dc ivac + dsb sy). CC segments only — NC segments
-// are rejected (safety gate). Returns true on success, false if rejected.
+// reader side clean+invalidates (dc civac + dsb sy). CC segments only — NC
+// segments are rejected (safety gate). Returns true on success, false if
+// rejected.
 inline bool cache_writeback(void* ptr, size_t len) {
     return get_global_allocator().cache_writeback(ptr, len);
 }

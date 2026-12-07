@@ -5,12 +5,15 @@
 //
 // Per AR.md AR-25:
 //   - (a) public API: uballoc_cache_writeback (dc cvac + dsb sy),
-//         uballoc_cache_invalidate (dc ivac + dsb sy); C mirrors.
+//         uballoc_cache_invalidate (dc civac + dsb sy); C mirrors.
 //   - (b) safety gate: runtime coherence-attribute check; NC segments
 //         rejected (node-killer lesson); explicit API is the only
 //         sanctioned path; RECOVER_FLUSH=ON + UBSE refuse-to-compile guard.
 //   - (c) protocol contract: writer write->writeback->(release publish),
-//         reader (acquire)->invalidate->read; 64B line granularity.
+//         reader (acquire)->invalidate->read; 64B line granularity;
+//         invalidate uses dc civac (clean+invalidate), so the caller must
+//         not have written to the invalidated range (or any byte sharing a
+//         64B cache line with it) to avoid clobbering peer data.
 //   - (d) composition with publish/registry flows.
 //
 // Test goals (Code phase):

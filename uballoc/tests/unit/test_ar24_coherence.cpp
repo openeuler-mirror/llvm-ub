@@ -178,7 +178,8 @@ static void test_graceful_unrecognized() {
 // be COHERENCE_CC when the fabric honors UBS_MEM_FLAG_CACHEABLE (Share(Cacheable)+).
 // When the fabric rejects it (ret=41 degrade-to-NC, Share(Cacheable)-), the
 // descriptor is COHERENCE_NC and this case SKIPs (no FAIL) — same fabric gate
-// model as AR25-5.
+// model as the AR25 Campaign-phase cross-node protocol tests (not yet
+// implemented; see test_ar25_cache_maintenance.cpp header).
 //
 // Detection: walk P0's segment directories (same path as
 // test_descriptor_carries_coherence). If ANY ready data segment is CC, the
@@ -259,7 +260,7 @@ static void test_cc_segment_real_creation() {
 
 // ---- AR24-5: cross-node CC segment + publish/lookup (fabric-gated) ----
 //
-// Two-node ROLE recipe (mirrors AR25-6 / test_malloc_on UBSE 2-node model):
+// Two-node ROLE recipe (mirrors test_malloc_on UBSE 2-node model):
 // verifies that a CC segment created on node A is correctly published and
 // looked up on node B, and node B's reader sees the CC coherence contract.
 // This is AR.md AR-24 (f): interaction with malloc_on/registry/uffd — here
@@ -284,15 +285,16 @@ static void test_cc_segment_real_creation() {
 // Share(Cacheable)+ confirmed that a CC segment borrowed cross-node WITHOUT
 // O_SYNC raises SIGBUS on the borrower's first read. CC cross-node data
 // visibility requires the application-managed cache maintenance protocol
-// (writer cache_writeback, reader cache_invalidate) — AR-25's scope. AR25-6
-// exercises the full cross-node protocol (cache_invalidate before read).
+// (writer cache_writeback, reader cache_invalidate) — AR-25's scope. The
+// full cross-node protocol test (cache_invalidate before read) is an AR-25
+// Campaign-phase test, not yet implemented (see test_ar25_cache_maintenance.cpp).
 //
 // Note: AR24 branch has no segment_coherence_of (that is AR25). P1 walks the
 // segment directory of the segment's owning rank to read coherence_flags.
 // Since P1 does not own the segment (P0 does), P1 reads P0's segment directory
 // via the metadata region P1 attaches as a borrower.
 //
-// Manual 2-node recipe (mirrors AR25-6 / test_malloc_on UBSE 2-node):
+// Manual 2-node recipe (mirrors test_malloc_on UBSE 2-node):
 //   # Node A (writer) — local machine:
 //   UBALLOC_ROLE=P0 ./test_ar24_coherence
 //   # Node B (reader) — 192.168.231.88:
@@ -450,8 +452,9 @@ void ar24_5_p1_reader() {
     // visibility therefore REQUIRES the application-managed cache maintenance
     // protocol (writer cache_writeback, reader cache_invalidate) — which is
     // AR-25's scope, not AR-24's. AR-24 ships the registry path + coherence
-    // contract; AR-25 ships the data-visibility protocol. AR25-6 exercises
-    // the full cross-node protocol (cache_invalidate before read).
+    // contract; AR-25 ships the data-visibility protocol. The full cross-node
+    // protocol test (cache_invalidate before read) is an AR-25 Campaign-phase
+    // test, not yet implemented (see test_ar25_cache_maintenance.cpp).
     //
     // AR24-5 therefore verifies only the registry + coherence-flags contract:
     //   1. lookup_by_type found P0's publish (info.owner_process >= 0)  [done]
@@ -494,7 +497,7 @@ int main() {
     test_graceful_unrecognized();
     test_cc_segment_real_creation();
 #ifdef UBALLOC_USE_UBSE
-    // AR24-5 two-node recipe (mirrors AR25-6 / test_malloc_on UBSE 2-node):
+    // AR24-5 two-node recipe (mirrors test_malloc_on UBSE 2-node):
     //   UBALLOC_ROLE=P0 -> writer on node A (creates CC segment, publishes)
     //   UBALLOC_ROLE=P1 -> reader on node B (looks up, verifies remote + CC)
     //   no UBALLOC_ROLE (ctest default) -> SKIP (single node cannot exercise

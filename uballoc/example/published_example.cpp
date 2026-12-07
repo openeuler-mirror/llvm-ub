@@ -91,8 +91,8 @@ int main(int argc, char* argv[]) {
     for (uint32_t i = 0; i < 8; i++) {
         cfg->values[i] = static_cast<uint64_t>(app_pid) * 1000 + i;
     }
-    uballoc::cache_writeback(cfg, sizeof(ConfigBlock));
     cfg->ready.store(1, std::memory_order_release);
+    uballoc::cache_writeback(cfg, sizeof(ConfigBlock));
 
     // --- Blocking lookup for peer's config ---
     std::cout << "  lookup_by_type_blocking(type_id=" << peer_type << ", 30s)..." << std::endl;

@@ -41,15 +41,17 @@ struct DistributedConfig {
     // AR-24 (c)+(d): heap-level coherence switch. Default is set by feature-
     // bit probing (ShmProvider::share_cacheable_supported, ub_feature bit 3
     // = Share(CC)+): Sharing(CC)+ → true (CC), Sharing(CC)− → false (NC).
-    // UBALLOC_COHERENCE env overrides the probe (cc/nc). P0 broadcasts the
-    // resolved value to all ranks via this struct, so the setting is heap-
-    // wide uniform — exactly the v1 granularity AR.md AR-24 (c) recommends
-    // ("heap-level switch recommended for v1; segments are the flag carrier,
-    // avoiding shared-layout upheaval"). Metadata segments follow cc_default_
-    // too (on Sharing(CC)+ fabrics a NC O_SYNC open is rejected by the device
-    // driver, so metadata must be CC). The EFFECTIVE per-segment coherence is
-    // recorded in SegmentDescriptor.coherence_flags so borrowers always match
-    // the real backing even when a CC create degraded to NC.
+    // UBALLOC_COHERENCE env overrides the probe (cc/nc). Each rank resolves
+    // cc_default_ independently (env + probe); config is per-rank local, not
+    // shared-memory broadcast. Consistency across ranks relies on uniform
+    // ub_feature (same fabric) and uniform env (deployment responsibility).
+    // The setting is heap-wide uniform per AR.md AR-24 (c) ("heap-level switch
+    // recommended for v1; segments are the flag carrier, avoiding shared-
+    // layout upheaval"). Metadata segments follow cc_default_ too (on
+    // Sharing(CC)+ fabrics a NC O_SYNC open is rejected by the device driver,
+    // so metadata must be CC). The EFFECTIVE per-segment coherence is recorded
+    // in SegmentDescriptor.coherence_flags so borrowers always match the real
+    // backing even when a CC create degraded to NC.
     bool cc_default_ = false;
 };
 

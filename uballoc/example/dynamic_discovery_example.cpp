@@ -86,8 +86,8 @@ int main(int argc, char** argv) {
     block->timestamp = static_cast<uint64_t>(::time(nullptr));
     std::snprintf(block->message, sizeof(block->message),
                   "Hello from P%d", app_pid);
-    uballoc::cache_writeback(block, sizeof(DataBlock));
     block->ready.store(1, std::memory_order_release);
+    uballoc::cache_writeback(block, sizeof(DataBlock));
 
     std::cout << "  Allocated+published at " << block
               << " app_pid=" << app_pid

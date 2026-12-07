@@ -102,8 +102,12 @@ uint32_t uballoc_node_index_of(const void *pointer);
  * Coherency (ARMv8: dc cvac + dsb sy) so a peer reader, after calling
  * uballoc_cache_invalidate on its side, observes the fresh data. Used to
  * publish writes on CC (cacheable) cross-node segments per the protocol:
- *   writer: write data -> uballoc_cache_writeback -> (release publish)
+ *   writer: write data -> (release publish: store flag) -> uballoc_cache_writeback
  *   reader: (acquire) -> uballoc_cache_invalidate -> read
+ * The writeback MUST come AFTER the release store (not before), so the
+ * freshly-stored flag is flushed to the Point of Coherency along with the
+ * payload. The library's internal code (claim_rank, set_slot_ready,
+ * registry publish) follows this order; examples and applications must too.
  *
  * SAFETY GATE: the segment backing `pointer` MUST be CC. Calling this on
  * an NC segment is rejected (returns false) — NC segments are strongly
@@ -123,9 +127,17 @@ bool uballoc_cache_writeback(void *pointer, size_t len);
 /**
  * AR-25: Application-managed cache maintenance — reader side.
  *
- * Invalidates cache lines covering [pointer, pointer+len) (ARMv8: dc ivac
- * + dsb sy) so the next read fetches fresh data from the Point of
- * Coherency. Pairs with uballoc_cache_writeback on the writer side.
+ * Clean+invalidate cache lines covering [pointer, pointer+len) (ARMv8:
+ * dc civac + dsb sy) so the next read fetches fresh data from the Point
+ * of Coherency. Pairs with uballoc_cache_writeback on the writer side.
+ *
+ * NOTE: ARMv8 dc civac first cleans dirty lines to the Point of Coherency,
+ * then invalidates. The caller MUST NOT have written to any byte in
+ * [pointer, pointer+len) (or any byte sharing a 64B cache line with that
+ * range) since the last cache_writeback — otherwise the clean step writes
+ * the caller's stale dirty copy back to PoC, clobbering the peer writer's
+ * just-published data ("lost update"). Split fields a peer mutates (e.g.
+ * a spinlock) from read-only payload fields into separate 64B cache lines.
  *
  * SAFETY GATE: same as uballoc_cache_writeback — CC segments only, NC
  * segments rejected. Returns true on success, false if rejected.

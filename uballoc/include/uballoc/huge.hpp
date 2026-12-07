@@ -227,115 +227,115 @@ struct Huge {
     // Otherwise every segment the run spans must be backed by node_filter
     // (malloc_on v1.1). On mismatch the scan skips past the first
     // mismatching segment's end — no run overlapping it can qualify.
-     void* scan_and_claim(HugeShared* sh, char* base,
-                          ThreadId id, size_t size, size_t slot_count,
-                          HugeDescriptor& out,
-                          uint32_t node_filter = UINT32_MAX) {
-         std::atomic<uint64_t>* slots = get_slots(sh);
-         std::atomic<uint64_t>* hint = get_hint(sh);
-         size_t active = active_slot_count(sh);
+    void* scan_and_claim(HugeShared* sh, char* base,
+                         ThreadId id, size_t size, size_t slot_count,
+                         HugeDescriptor& out,
+                         uint32_t node_filter = UINT32_MAX) {
+        std::atomic<uint64_t>* slots = get_slots(sh);
+        std::atomic<uint64_t>* hint = get_hint(sh);
+        size_t active = active_slot_count(sh);
 
-         if (active == 0 || slot_count > active) return nullptr;
+        if (active == 0 || slot_count > active) return nullptr;
 
-         HugeSlotBackingFn backing_fn = nullptr;
-         if (node_filter != UINT32_MAX) {
-             backing_fn = huge_slot_backing_node_fn().load(std::memory_order_acquire);
-             if (!backing_fn) return nullptr;  // cannot verify — do not claim
-         }
-
-#ifdef __aarch64__
-         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-             asm volatile("dc civac, %0" : : "r"(hint) : "memory");
-         }
-#endif
-         size_t start_hint = hint->load(std::memory_order_acquire);
-         if (start_hint >= active) start_hint = 0;
-
-         for (size_t pass = 0; pass < 2; ++pass) {
-             size_t i = (pass == 0) ? start_hint : 0;
-             size_t end = (pass == 0) ? active : start_hint;
-
-             while (i + slot_count <= end) {
-                 bool all_free = true;
-                 size_t next_i = i;
-                 for (size_t j = i; j < i + slot_count; ++j) {
-#ifdef __aarch64__
-                     if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-                         asm volatile("dc civac, %0" : : "r"(&slots[j]) : "memory");
-                     }
-#endif
-                     uint64_t val = slots[j].load(std::memory_order_acquire);
-                     if (val != 0) {
-                         all_free = false;
-                         size_t existing_count = get_slot_count(val);
-                         next_i = (existing_count > 0) ? j + existing_count : j + 1;
-                         break;
-                     }
-                 }
-
-                 if (!all_free) {
-                     i = next_i;
-                     continue;
-                 }
-
-                 if (backing_fn) {
-                     size_t first_seg = i / HUGE_SLOTS_PER_SEGMENT;
-                     size_t last_seg = (i + slot_count - 1) / HUGE_SLOTS_PER_SEGMENT;
-                     bool node_ok = true;
-                     for (size_t sg = first_seg; sg <= last_seg; ++sg) {
-                         // backing_fn's contract is a FLAT slot index (see
-                         // huge_slot_backing_static in global.hpp: it internally
-                         // divides by HUGE_SLOTS_PER_SEGMENT to get the seg).
-                         // sg here is a SEGMENT index, so convert back to that
-                         // segment's first slot index before calling. Passing
-                         // sg directly would be divided twice, querying the
-                         // wrong segment (e.g. seg 0..63 all return seg 0's
-                         // provider_node) and silently breaking node targeting.
-                         if (backing_fn(sg * HUGE_SLOTS_PER_SEGMENT) != node_filter) {
-                             node_ok = false;
-                             // Skip past the whole mismatching segment.
-                             next_i = (sg + 1) * HUGE_SLOTS_PER_SEGMENT;
-                             break;
-                         }
-                     }
-                     if (!node_ok) {
-                         i = next_i;
-                         continue;
-                     }
-                 }
-
-                 uint64_t desired = make_slot_value(id, slot_count);
-                 uint64_t expected = 0;
-                 if (slots[i].compare_exchange_strong(expected, desired,
-                         std::memory_order_acq_rel, std::memory_order_acquire)) {
-                     for (size_t j = i + 1; j < i + slot_count; ++j) {
-                         slots[j].store(desired, std::memory_order_release);
-#ifdef __aarch64__
-                         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-                             asm volatile("dc cvac, %0" : : "r"(&slots[j]) : "memory");
-                         }
-#endif
-                     }
-                     std::atomic_thread_fence(std::memory_order_release);
-                     hint->store(i + slot_count, std::memory_order_release);
-#ifdef __aarch64__
-                     if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-                         asm volatile("dc cvac, %0" : : "r"(hint) : "memory");
-                     }
-#endif
-
-                    out.index = allocator.next_index++;
-                    out.offset_raw = i * HugeSize::SLAB_SIZE;
-                    out.size_val = size;
-                    out.state.store(HugeStateEnum::LIVE, std::memory_order_relaxed);
-                    return base + out.offset_raw;
-                }
-
-                i += 1;
-            }
+        HugeSlotBackingFn backing_fn = nullptr;
+        if (node_filter != UINT32_MAX) {
+            backing_fn = huge_slot_backing_node_fn().load(std::memory_order_acquire);
+            if (!backing_fn) return nullptr;  // cannot verify — do not claim
         }
 
-        return nullptr;
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            asm volatile("dc civac, %0" : : "r"(hint) : "memory");
+        }
+#endif
+        size_t start_hint = hint->load(std::memory_order_acquire);
+        if (start_hint >= active) start_hint = 0;
+
+        for (size_t pass = 0; pass < 2; ++pass) {
+            size_t i = (pass == 0) ? start_hint : 0;
+            size_t end = (pass == 0) ? active : start_hint;
+
+            while (i + slot_count <= end) {
+                bool all_free = true;
+                size_t next_i = i;
+                for (size_t j = i; j < i + slot_count; ++j) {
+#ifdef __aarch64__
+                    if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                        asm volatile("dc civac, %0" : : "r"(&slots[j]) : "memory");
+                    }
+#endif
+                    uint64_t val = slots[j].load(std::memory_order_acquire);
+                    if (val != 0) {
+                        all_free = false;
+                        size_t existing_count = get_slot_count(val);
+                        next_i = (existing_count > 0) ? j + existing_count : j + 1;
+                        break;
+                    }
+                }
+
+                if (!all_free) {
+                    i = next_i;
+                    continue;
+                }
+
+                if (backing_fn) {
+                    size_t first_seg = i / HUGE_SLOTS_PER_SEGMENT;
+                    size_t last_seg = (i + slot_count - 1) / HUGE_SLOTS_PER_SEGMENT;
+                    bool node_ok = true;
+                    for (size_t sg = first_seg; sg <= last_seg; ++sg) {
+                        // backing_fn's contract is a FLAT slot index (see
+                        // huge_slot_backing_static in global.hpp: it internally
+                        // divides by HUGE_SLOTS_PER_SEGMENT to get the seg).
+                        // sg here is a SEGMENT index, so convert back to that
+                        // segment's first slot index before calling. Passing
+                        // sg directly would be divided twice, querying the
+                        // wrong segment (e.g. seg 0..63 all return seg 0's
+                        // provider_node) and silently breaking node targeting.
+                        if (backing_fn(sg * HUGE_SLOTS_PER_SEGMENT) != node_filter) {
+                            node_ok = false;
+                            // Skip past the whole mismatching segment.
+                            next_i = (sg + 1) * HUGE_SLOTS_PER_SEGMENT;
+                            break;
+                        }
+                    }
+                    if (!node_ok) {
+                        i = next_i;
+                        continue;
+                    }
+                }
+
+                uint64_t desired = make_slot_value(id, slot_count);
+                uint64_t expected = 0;
+                if (slots[i].compare_exchange_strong(expected, desired,
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    for (size_t j = i + 1; j < i + slot_count; ++j) {
+                        slots[j].store(desired, std::memory_order_release);
+#ifdef __aarch64__
+                        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                            asm volatile("dc cvac, %0" : : "r"(&slots[j]) : "memory");
+                        }
+#endif
+                    }
+                    std::atomic_thread_fence(std::memory_order_release);
+                    hint->store(i + slot_count, std::memory_order_release);
+#ifdef __aarch64__
+                    if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                        asm volatile("dc cvac, %0" : : "r"(hint) : "memory");
+                    }
+#endif
+
+                   out.index = allocator.next_index++;
+                   out.offset_raw = i * HugeSize::SLAB_SIZE;
+                   out.size_val = size;
+                   out.state.store(HugeStateEnum::LIVE, std::memory_order_relaxed);
+                   return base + out.offset_raw;
+               }
+
+               i += 1;
+           }
+       }
+
+       return nullptr;
     }
 
     // Node-targeted allocation (malloc_on v1.1,

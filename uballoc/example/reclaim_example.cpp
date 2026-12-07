@@ -163,6 +163,14 @@ static int run_p0() {
     // to let P1's exit + cross-node detach propagate, satisfies both: the
     // signal was already detected (P1 was alive), and P1 is gone before
     // reclaim starts (no borrow-block).
+    //
+    // Known trade-off: 2s is a heuristic. If P1 is slower (e.g. under load,
+    // daemon-side detach propagation lag), P0's reclaim may still hit 1024
+    // (ATTACH_USING) retries — each blocks ~1s in shm_unlink's retry loop.
+    // The example's 90s reclaim timeout (lookup_by_type_blocking timeout)
+    // provides a backstop; a production deployment would use a deterministic
+    // ack (P1 publishes TYPE_P1_EXITED after finalize, P0 waits for it)
+    // instead of a timed sleep. This example keeps the sleep for simplicity.
     void* done_ptr = uballoc::malloc(64, TYPE_P0_DONE);
     if (done_ptr) {
         memset(done_ptr, 0, 64);
