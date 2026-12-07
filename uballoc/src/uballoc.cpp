@@ -32,6 +32,14 @@ uint32_t uballoc_node_index_of(const void *pointer) {
     return uballoc::get_global_allocator().node_index_of(pointer);
 }
 
+bool uballoc_cache_writeback(void *pointer, size_t len) {
+    return uballoc::get_global_allocator().cache_writeback(pointer, len);
+}
+
+bool uballoc_cache_invalidate(void *pointer, size_t len) {
+    return uballoc::get_global_allocator().cache_invalidate(pointer, len);
+}
+
 void uballoc_free(void *pointer) {
     uballoc::get_global_allocator().free(pointer);
 }

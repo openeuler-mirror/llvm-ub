@@ -12,6 +12,7 @@
 
 #include "packed.hpp"
 #include "cache.hpp"
+#include "log.hpp"
 
 namespace uballoc {
 
@@ -105,7 +106,12 @@ struct BitSet {
             asm volatile("dc civac, %0" : : "r"(&dense[row]) : "memory");
         }
 #endif
-        assert((dense[row] & (1ULL << col)) == 0);
+        if (dense[row] & (1ULL << col)) {
+            LOG_WARN("BitSet::set: bit already set (row=" << row
+                     << " col=" << col << ") — cross-process free race"
+                     << " (free_remote fill vs concurrent free_local set)");
+            return;
+        }
         dense[row] |= (1ULL << col);
         flush(&dense[row], Invalidate::No);
 #ifdef __aarch64__

@@ -17,29 +17,15 @@ static bool verify(void* p, size_t n, uint8_t v) {
     return true;
 }
 
-static bool cc_mode() {
-    const char* env = std::getenv("UBALLOC_COHERENCE");
-    return env && std::string(env) == "cc";
-}
-
+// AR-25: use uballoc's cache maintenance API instead of hand-rolled
+// dc cvac/dc civac. The API includes a safety gate that rejects NC
+// segments (no-op on POSIX, rejected on UBSE NC).
 static void cc_writeback(void* p, size_t n) {
-#ifdef __aarch64__
-    if (!cc_mode()) return;
-    char* addr = static_cast<char*>(p);
-    for (size_t off = 0; off < n; off += 64)
-        asm volatile("dc cvac, %0" : : "r"(addr + off) : "memory");
-    asm volatile("dsb sy" ::: "memory");
-#endif
+    uballoc::cache_writeback(p, n);
 }
 
 static void cc_invalidate(void* p, size_t n) {
-#ifdef __aarch64__
-    if (!cc_mode()) return;
-    char* addr = static_cast<char*>(p);
-    for (size_t off = 0; off < n; off += 64)
-        asm volatile("dc civac, %0" : : "r"(addr + off) : "memory");
-    asm volatile("dsb sy" ::: "memory");
-#endif
+    uballoc::cache_invalidate(p, n);
 }
 
 static void section(const char* title) {

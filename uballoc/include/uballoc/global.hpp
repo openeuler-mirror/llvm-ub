@@ -2018,6 +2018,124 @@ public:
         return UINT32_MAX;  // foreign pointer (or un-mapped remote rank)
     }
 
+    // AR-25: locate the segment backing `ptr` and return its coherence_flags
+    // (COHERENCE_NC / COHERENCE_CC). Returns UINT32_MAX when the pointer is
+    // not a uballoc allocation, the owning rank's metadata is not mapped
+    // locally, or the descriptor is not ready/CRC-invalid. Mirrors
+    // node_index_of's Small/Large/Huge dispatch but returns coherence_flags
+    // (with CRC validation via segment_directory's ready+CRC check) instead
+    // of provider_node. This is the safety-gate primitive for the cache
+    // maintenance API: NC segments must be rejected (the node-killer lesson).
+    uint32_t segment_coherence_of(const void* ptr) {
+        if (!ptr || !initialized_) return UINT32_MAX;
+        auto& a = current_allocator();
+
+        auto so = a.small.checked_pointer_to_offset(const_cast<void*>(ptr));
+        if (so) {
+            if (!a.small.slabs) return UINT32_MAX;
+            SlabIndex<Small> idx = a.small.data->into_index(*so);
+            return slab_coherence_impl(*a.small.slabs, idx, 0);
+        }
+        auto lo = a.large.checked_pointer_to_offset(const_cast<void*>(ptr));
+        if (lo) {
+            if (!a.large.slabs) return UINT32_MAX;
+            SlabIndex<Large> idx = a.large.data->into_index(*lo);
+            return slab_coherence_impl(*a.large.slabs, idx, 1);
+        }
+        // Huge: same flat-slot window as node_index_of. The Huge segment's
+        // coherence lives in OUR rank's segment directory (Huge slots are
+        // flat-indexed within the owning rank's window).
+        {
+            uintptr_t off = reinterpret_cast<uintptr_t>(ptr)
+                - reinterpret_cast<uintptr_t>(a.huge.region_base);
+            if (off < MAX_HUGE_SLOTS * HugeSize::SLAB_SIZE) {
+                size_t slot = static_cast<size_t>(off / HugeSize::SLAB_SIZE);
+                size_t seg_idx = slot / HUGE_SLOTS_PER_SEGMENT;
+                if (seg_idx >= MAX_SEGMENTS) return UINT32_MAX;
+                SegmentDirectory* dir = backend_.segment_directory(rank_, 2);
+                if (!dir) return UINT32_MAX;
+                if (seg_idx >= dir->count.load(std::memory_order_acquire)) return UINT32_MAX;
+                if (dir->descs[seg_idx].ready.load(std::memory_order_acquire) != 1u)
+                    return UINT32_MAX;
+                if (dir->descs[seg_idx].crc32 != dir->descs[seg_idx].compute_checksum())
+                    return UINT32_MAX;
+                return dir->descs[seg_idx].coherence_flags;
+            }
+        }
+        return UINT32_MAX;
+    }
+
+    template<typename B>
+    uint32_t slab_coherence_impl(Slab<B>& slabs, SlabIndex<B> idx, int bracket) {
+        int pid = slabs.find_process(idx.get());
+        if (pid < 0 || pid >= static_cast<int>(MAX_PROCESSES)) return UINT32_MAX;
+        size_t local_idx = idx.get() - slabs.cumulative[pid];
+        auto loc = slabs.find_segment(pid, local_idx);
+        if (loc.seg >= MAX_SEGMENTS) return UINT32_MAX;
+        SegmentDirectory* dir = backend_.segment_directory(pid, bracket);
+        if (!dir || static_cast<size_t>(loc.seg) >= MAX_SEGMENTS) return UINT32_MAX;
+        if (dir->descs[loc.seg].ready.load(std::memory_order_acquire) != 1u)
+            return UINT32_MAX;
+        // CRC guards coherence_flags (it is in the CRC span); a CRC mismatch
+        // means the descriptor is being written or corrupt — treat as unknown.
+        if (dir->descs[loc.seg].crc32 != dir->descs[loc.seg].compute_checksum())
+            return UINT32_MAX;
+        return dir->descs[loc.seg].coherence_flags;
+    }
+
+    // AR-25 (a)+(b): application-managed cache maintenance — writer side.
+    // Cleans cache lines covering [ptr, ptr+len) to Point of Coherency
+    // (dc cvac + dsb sy) so a peer reader (after its own invalidate) observes
+    // the writes. SAFETY GATE: the segment backing `ptr` MUST be CC —
+    // calling this on an NC segment is rejected (returns false) because NC
+    // segments are strongly consistent and implicit cache maintenance is
+    // unnecessary AND unsafe (the node-killer lesson: flushing NC lines can
+    // corrupt peer state). The explicit API is the only sanctioned path.
+    // Returns true on success, false if rejected (NC/foreign ptr/not init).
+    bool cache_writeback(void* ptr, size_t len) {
+        if (!ptr || len == 0) return false;
+        if (!initialized_) return false;
+        uint32_t coh = segment_coherence_of(ptr);
+        if (coh == UINT32_MAX) {
+            LOG_WARN("AR-25 cache_writeback: ptr=" << ptr
+                     << " not a known uballoc allocation (or metadata unavailable) — rejected");
+            return false;
+        }
+        if (coh != SegmentDescriptor::COHERENCE_CC) {
+            LOG_WARN("AR-25 cache_writeback: ptr=" << ptr
+                     << " is on an NC segment (coherence_flags=" << coh
+                     << ") — rejected (NC is strongly consistent; explicit"
+                     << " maintenance is unsafe and unnecessary per AR-25 (b))");
+            return false;
+        }
+        cache_writeback_inner(ptr, len);
+        return true;
+    }
+
+    // AR-25 (a)+(b): application-managed cache maintenance — reader side.
+    // Invalidates cache lines covering [ptr, ptr+len) (dc ivac + dsb sy) so
+    // the next read fetches fresh data from the Point of Coherency. SAFETY
+    // GATE: same as cache_writeback — CC segments only, NC rejected.
+    bool cache_invalidate(void* ptr, size_t len) {
+        if (!ptr || len == 0) return false;
+        if (!initialized_) return false;
+        uint32_t coh = segment_coherence_of(ptr);
+        if (coh == UINT32_MAX) {
+            LOG_WARN("AR-25 cache_invalidate: ptr=" << ptr
+                     << " not a known uballoc allocation (or metadata unavailable) — rejected");
+            return false;
+        }
+        if (coh != SegmentDescriptor::COHERENCE_CC) {
+            LOG_WARN("AR-25 cache_invalidate: ptr=" << ptr
+                     << " is on an NC segment (coherence_flags=" << coh
+                     << ") — rejected (NC is strongly consistent; explicit"
+                     << " maintenance is unsafe and unnecessary per AR-25 (b))");
+            return false;
+        }
+        cache_invalidate_inner(ptr, len);
+        return true;
+    }
+
     // Combined malloc+publish: allocates `size` bytes and publishes the pointer
     // under `type_id` in one call. On publish failure, the allocation is freed
     // and nullptr is returned.
@@ -2762,6 +2880,18 @@ inline uint32_t node_index_local() {
 
 inline uint32_t node_index_of(const void* ptr) {
     return get_global_allocator().node_index_of(ptr);
+}
+
+// AR-25: application-managed cache maintenance API. See GlobalAllocator
+// members for the full contract. Writer side cleans (dc cvac + dsb sy),
+// reader side invalidates (dc ivac + dsb sy). CC segments only — NC segments
+// are rejected (safety gate). Returns true on success, false if rejected.
+inline bool cache_writeback(void* ptr, size_t len) {
+    return get_global_allocator().cache_writeback(ptr, len);
+}
+
+inline bool cache_invalidate(void* ptr, size_t len) {
+    return get_global_allocator().cache_invalidate(ptr, len);
 }
 
 inline void free(void* ptr) {

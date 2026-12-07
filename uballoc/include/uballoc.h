@@ -95,6 +95,43 @@ uint32_t uballoc_node_index_local(void);
  */
 uint32_t uballoc_node_index_of(const void *pointer);
 
+/**
+ * AR-25: Application-managed cache maintenance — writer side.
+ *
+ * Cleans cache lines covering [pointer, pointer+len) to the Point of
+ * Coherency (ARMv8: dc cvac + dsb sy) so a peer reader, after calling
+ * uballoc_cache_invalidate on its side, observes the fresh data. Used to
+ * publish writes on CC (cacheable) cross-node segments per the protocol:
+ *   writer: write data -> uballoc_cache_writeback -> (release publish)
+ *   reader: (acquire) -> uballoc_cache_invalidate -> read
+ *
+ * SAFETY GATE: the segment backing `pointer` MUST be CC. Calling this on
+ * an NC segment is rejected (returns false) — NC segments are strongly
+ * consistent and explicit cache maintenance is both unnecessary and
+ * unsafe (the node-killer lesson). The explicit API is the only sanctioned
+ * path; the recovery path's implicit flush() remains gated by
+ * UBALLOC_RECOVER_FLUSH (separate concern).
+ *
+ * `len` is rounded up to SIZE_CACHE_LINE (64B) internally. Callers should
+ * align to 64B to avoid false sharing with adjacent writer's cache lines.
+ *
+ * Returns true on success, false if rejected (NC segment, foreign pointer,
+ * or uninitialized).
+ */
+bool uballoc_cache_writeback(void *pointer, size_t len);
+
+/**
+ * AR-25: Application-managed cache maintenance — reader side.
+ *
+ * Invalidates cache lines covering [pointer, pointer+len) (ARMv8: dc ivac
+ * + dsb sy) so the next read fetches fresh data from the Point of
+ * Coherency. Pairs with uballoc_cache_writeback on the writer side.
+ *
+ * SAFETY GATE: same as uballoc_cache_writeback — CC segments only, NC
+ * segments rejected. Returns true on success, false if rejected.
+ */
+bool uballoc_cache_invalidate(void *pointer, size_t len);
+
 void *uballoc_realloc(void *pointer, size_t size);
 
 /**

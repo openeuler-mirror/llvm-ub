@@ -163,6 +163,39 @@ inline std::atomic<bool>& cc_mode_enabled() {
     return enabled;
 }
 
+// AR-25: cache maintenance primitives for the explicit public API
+// (uballoc_cache_writeback / uballoc_cache_invalidate). These are ALWAYS
+// compiled (not gated by UBALLOC_RECOVER_FLUSH) — the explicit API is the
+// only sanctioned path for application-managed cache maintenance on CC
+// segments, gated instead by a runtime coherence safety gate (NC segments
+// are rejected). RECOVER_FLUSH remains the gate for the recovery path's
+// implicit flush() calls (separate concern).
+inline void cache_writeback_inner(void* address, size_t size) {
+    if (!address || size == 0) return;
+    for (size_t offset = 0; offset < size; offset += SIZE_CACHE_LINE) {
+        void* line = static_cast<char*>(address) + offset;
+#ifdef __aarch64__
+        asm volatile("dc cvac, %0" : : "r" (line) : "memory");
+#endif
+    }
+#ifdef __aarch64__
+    asm volatile("dsb sy" : : : "memory");
+#endif
+}
+
+inline void cache_invalidate_inner(void* address, size_t size) {
+    if (!address || size == 0) return;
+    for (size_t offset = 0; offset < size; offset += SIZE_CACHE_LINE) {
+        void* line = static_cast<char*>(address) + offset;
+#ifdef __aarch64__
+        asm volatile("dc civac, %0" : : "r" (line) : "memory");
+#endif
+    }
+#ifdef __aarch64__
+    asm volatile("dsb sy" : : : "memory");
+#endif
+}
+
 inline void flush(void* address, size_t size, Invalidate invalidate) {
     (void)address; (void)size; (void)invalidate;
 #ifdef UBALLOC_RECOVER_FLUSH
