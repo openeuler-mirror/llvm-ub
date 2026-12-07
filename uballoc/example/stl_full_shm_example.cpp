@@ -112,6 +112,22 @@ int main(int argc, char** argv) {
         for (int i = 1; i <= 3; ++i) (*map)[i] = i * 10;
         for (int i = 1; i <= 3; ++i) (*umap)[i] = i * 100;
 
+        // CC mode: per-header cache_writeback is insufficient. STL containers'
+        // dynamically-allocated nodes/buffers (vector's data buffer, set/map's
+        // tree nodes, umap's bucket array + nodes) are scattered throughout
+        // P0's small data segment, NOT adjacent to the container header. Only
+        // flushing the header leaves the internal nodes in P0's CPU cache,
+        // invisible to P1 across nodes. Write back the entire small data
+        // segment so every header AND every internal node reaches the Point
+        // of Coherency.
+        {
+            auto& ga = uballoc::get_global_allocator<uballoc::DistributedShmBackend<>>();
+            void* seg = ga.backend().data_address(ga.rank(), 0, 0);
+            if (seg) {
+                uballoc::cache_writeback(seg, 4 * 1024 * 1024);
+            }
+        }
+
         std::cout << "  vector: size=" << vec->size()
                   << " data=[";
         for (size_t i = 0; i < vec->size(); ++i)
@@ -154,6 +170,29 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << "  P1 signaled done" << std::endl;
+
+        // CC mode: P1 modified BOTH segments in its phase-2 (see P1's
+        // matching comment):
+        //   - P1's small data segment: freshly-allocated tree/bucket nodes.
+        //   - P0's small data segment: the container headers + existing
+        //     tree node pointers that P1 rewired.
+        // P0's own CPU cache still holds the phase-1 lines (warm + stale),
+        // so P0 must invalidate BOTH segments before reading — its own
+        // (to see P1's edits to headers + existing node pointers) and P1's
+        // (to traverse into P1's newly-allocated nodes). Without this,
+        // P0 reads stale size/pointers and the assertions below fail.
+        {
+            auto& ga = uballoc::get_global_allocator<uballoc::DistributedShmBackend<>>();
+            void* my_seg = ga.backend().data_address(ga.rank(), 0, 0);
+            if (my_seg) {
+                uballoc::cache_invalidate(my_seg, 4 * 1024 * 1024);
+            }
+            int p1 = done.owner_process;  // P1's rank (publisher of TYPE_P1_DONE)
+            void* p1_seg = ga.backend().data_address(p1, 0, 0);
+            if (p1_seg) {
+                uballoc::cache_invalidate(p1_seg, 4 * 1024 * 1024);
+            }
+        }
 
         section("P0: Verifying P1's additions");
 
@@ -209,6 +248,26 @@ int main(int argc, char** argv) {
         auto* map  = reinterpret_cast<uballoc::ShmMap<int, int>*>(map_info.address);
         auto* umap = reinterpret_cast<uballoc::ShmUmap<int, int>*>(umap_info.address);
 
+        // CC mode: STL containers (set/map/umap) have internal nodes
+        // scattered across the PUBLISHER's (P0's) small data segment, NOT
+        // P1's own. cache_invalidate on just the header is insufficient —
+        // the internal tree/bucket nodes are at different addresses within
+        // P0's segment. Invalidate the publisher's entire small data
+        // segment so all internal nodes are pulled fresh on next access.
+        // BUG FIX: the original code used ga.rank() (P1's own segment, which
+        // holds nothing of P0's), which left vector working only by accident
+        // (cold cache lines on P0's segment read straight from memory) and
+        // broke set/map/umap traversal because their tree nodes' cache lines
+        // happened to be hot from P0's own prior writes.
+        {
+            auto& ga = uballoc::get_global_allocator<uballoc::DistributedShmBackend<>>();
+            int owner = vec_info.owner_process;  // P0 published all 4 containers
+            void* seg = ga.backend().data_address(owner, 0, 0);
+            if (seg) {
+                uballoc::cache_invalidate(seg, 4 * 1024 * 1024);
+            }
+        }
+
         std::cout << "  vector -> " << vec << " (owner=P" << vec_info.owner_process << ")" << std::endl;
         std::cout << "  set    -> " << set << " (owner=P" << set_info.owner_process << ")" << std::endl;
         std::cout << "  map    -> " << map << " (owner=P" << map_info.owner_process << ")" << std::endl;
@@ -249,6 +308,27 @@ int main(int argc, char** argv) {
 
         (*umap)[4] = 400;
         std::cout << "  umap: added {4:400} -> size=" << umap->size() << std::endl;
+
+        // CC mode: P1's inserts touched BOTH segments:
+        //   - P1's own small data segment: freshly-allocated tree/bucket
+        //     nodes for the new entries.
+        //   - P0's small data segment: the container headers (root ptr,
+        //     size updated) AND the existing tree nodes whose child/sibling
+        //     pointers were rewired to link in P1's new nodes.
+        // Per-header cache_writeback is insufficient — write back BOTH
+        // segments so P0 sees P1's additions when it verifies below.
+        {
+            auto& ga = uballoc::get_global_allocator<uballoc::DistributedShmBackend<>>();
+            void* my_seg = ga.backend().data_address(ga.rank(), 0, 0);
+            if (my_seg) {
+                uballoc::cache_writeback(my_seg, 4 * 1024 * 1024);
+            }
+            int owner = vec_info.owner_process;  // P0's rank
+            void* owner_seg = ga.backend().data_address(owner, 0, 0);
+            if (owner_seg) {
+                uballoc::cache_writeback(owner_seg, 4 * 1024 * 1024);
+            }
+        }
 
         section("P1: Signaling completion");
         uballoc::publish(reinterpret_cast<void*>(1), 0, TYPE_P1_DONE);

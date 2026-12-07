@@ -35,12 +35,14 @@ static void write_pattern(void* p, size_t size) {
     auto* bytes = static_cast<uint8_t*>(p);
     for (size_t off = 0; off < size; off += SAMPLE_STRIDE) {
         bytes[off] = static_cast<uint8_t>((off / SAMPLE_STRIDE) & 0xFF);
+        uballoc::cache_writeback(bytes + off, 64);
     }
 }
 
 static bool verify_pattern(void* p, size_t size) {
     auto* bytes = static_cast<uint8_t*>(p);
     for (size_t off = 0; off < size; off += SAMPLE_STRIDE) {
+        uballoc::cache_invalidate(bytes + off, 64);
         uint8_t expected = static_cast<uint8_t>((off / SAMPLE_STRIDE) & 0xFF);
         if (bytes[off] != expected) return false;
     }

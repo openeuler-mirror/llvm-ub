@@ -1764,6 +1764,11 @@ public:
                     char* seg_base = static_cast<char*>(entry.region.address);
                     if (seg_base) {
                         SegmentHeader* hdr = reinterpret_cast<SegmentHeader*>(seg_base);
+#ifdef __aarch64__
+                        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                            asm volatile("dc civac, %0" : : "r"(&hdr->live_slab_count) : "memory");
+                        }
+#endif
                         if (hdr->live_slab_count.load(std::memory_order_acquire) == 0) {
                             detach_segment(b, static_cast<int>(s));
                             delete_segment(b, static_cast<int>(s));

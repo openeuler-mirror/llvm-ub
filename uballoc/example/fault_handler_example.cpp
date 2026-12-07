@@ -89,12 +89,15 @@ int main(int argc, char** argv) {
         block_a->rank = 0;
         block_a->block_b_addr = 0;
         std::snprintf(block_a->message, sizeof(block_a->message), "Hello from P0");
+        uballoc::cache_writeback(block_a, sizeof(DataBlock));
         block_a->ready.store(1, std::memory_order_release);
 
         std::cout << "  P0: allocated+published block A at " << block_a << std::endl;
 
         // Wait for P1 to confirm it read block A.
-        while (block_a->ready.load(std::memory_order_acquire) != 2) {
+        while (true) {
+            uballoc::cache_invalidate(block_a, sizeof(DataBlock));
+            if (block_a->ready.load(std::memory_order_acquire) == 2) break;
             ::usleep(10000);
         }
         std::cout << "  P0: P1 confirmed receipt of block A" << std::endl;
@@ -109,20 +112,20 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::memset(block_b, BLOCK_B_PATTERN, BLOCK_B_SIZE);
+        uballoc::cache_writeback(block_b, BLOCK_B_SIZE);
 
         std::cout << "  P0: allocated block B at " << block_b
                   << " (new huge segment, not yet attached by P1)" << std::endl;
 
-        // Store block B's address in block A and signal P1.
-        // The release store on ready ensures that all prior writes
-        // (including the segment directory update in create_data_segment)
-        // are visible to P1 after its acquire load.
         block_a->block_b_addr = static_cast<uint64_t>(
             reinterpret_cast<uintptr_t>(block_b));
+        uballoc::cache_writeback(block_a, sizeof(DataBlock));
         block_a->ready.store(3, std::memory_order_release);
 
         // Wait for P1 to finish.
-        while (block_a->ready.load(std::memory_order_acquire) != 4) {
+        while (true) {
+            uballoc::cache_invalidate(block_a, sizeof(DataBlock));
+            if (block_a->ready.load(std::memory_order_acquire) == 4) break;
             ::usleep(10000);
         }
         std::cout << "  P0: P1 signaled done" << std::endl;
@@ -149,7 +152,9 @@ int main(int argc, char** argv) {
     }
 
     DataBlock* peer = static_cast<DataBlock*>(info.address);
-    while (peer->ready.load(std::memory_order_acquire) != 1) {
+    while (true) {
+        uballoc::cache_invalidate(peer, sizeof(DataBlock));
+        if (peer->ready.load(std::memory_order_acquire) == 1) break;
         ::usleep(1000);
     }
 
@@ -161,10 +166,13 @@ int main(int argc, char** argv) {
     std::cout << "  P1: block A verified (eager attach OK)" << std::endl;
 
     // Signal P0 to allocate block B.
+    uballoc::cache_writeback(peer, sizeof(DataBlock));
     peer->ready.store(2, std::memory_order_release);
 
     // Wait for P0 to allocate block B and store its address.
-    while (peer->ready.load(std::memory_order_acquire) != 3) {
+    while (true) {
+        uballoc::cache_invalidate(peer, sizeof(DataBlock));
+        if (peer->ready.load(std::memory_order_acquire) == 3) break;
         ::usleep(10000);
     }
 
@@ -209,6 +217,7 @@ int main(int argc, char** argv) {
 
     // Verify block B's contents (the entire buffer is accessible now).
     bool ok = true;
+    uballoc::cache_invalidate(reinterpret_cast<void*>(block_b_addr), BLOCK_B_SIZE);
     for (size_t i = 0; i < BLOCK_B_SIZE; ++i) {
         if (bp[i] != BLOCK_B_PATTERN) {
             ok = false;
@@ -228,6 +237,7 @@ int main(int argc, char** argv) {
               << std::endl;
 
     // Signal P0 that we're done.
+    uballoc::cache_writeback(peer, sizeof(DataBlock));
     peer->ready.store(4, std::memory_order_release);
 
     std::cout << "  P1: test passed — uffd lazy-attached a remote segment on demand"

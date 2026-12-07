@@ -17,9 +17,11 @@
 
 static void write_pattern(void* ptr, size_t size, uint8_t pattern) {
     memset(ptr, pattern, size);
+    uballoc::cache_writeback(ptr, size);
 }
 
 static void verify_pattern(void* ptr, size_t size, uint8_t expected) {
+    uballoc::cache_invalidate(ptr, size);
     for (size_t i = 0; i < size; i++) {
         auto actual = static_cast<uint8_t*>(ptr)[i];
         if (actual != expected) {

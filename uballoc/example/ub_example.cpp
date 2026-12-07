@@ -227,12 +227,27 @@ int main(int argc, char** argv) {
         std::atomic<uint32_t> state_;
     };
 
+    // SharedBuffer layout: the SpinMutex lives in its OWN cache line, and
+    // the data-payload fields (data/size/generation) live in a SEPARATE cache
+    // line. This is critical for CC-mode correctness: P1's lock()/unlock()
+    // dirty the mutex's cache line (state_ is CAS'd). If the mutex shared a
+    // cache line with data/size/generation, P1's cc_invalidate on the
+    // SharedBuffer would dc civac a DIRTY cache line, writing back P1's stale
+    // view of data/size/generation to memory and clobbering P0's just-written
+    // realloc updates ("lost update" bug). With the fields separated, P1 only
+    // cc_invalidates the payload cache line, which P1 never writes to — so
+    // dc civac on it is a pure invalidate (no writeback) and P0's writes are
+    // preserved.
     struct alignas(64) SharedBuffer {
-        SpinMutex mutex;
-        void*  data;
-        size_t size;
-        uint64_t generation;
+        SpinMutex mutex;                 // cache line 0 (offset 0)
+        char      pad1[60];              // pad to 64 bytes
+        void*     data;                  // cache line 1 (offset 64)
+        size_t    size;                  // offset 72
+        uint64_t  generation;            // offset 80
+        char      pad2[40];              // pad to 128 bytes
     };
+    static_assert(sizeof(SharedBuffer) == 128, "SharedBuffer must be 2 cache lines");
+    static_assert(alignof(SharedBuffer) == 64, "SharedBuffer must be cache-line aligned");
 
     if (rank == 0) {
         auto* sb = uballoc::shm_new<SharedBuffer>(uballoc::pub_tid{TYPE_SHARED_BUF});
@@ -278,8 +293,18 @@ int main(int argc, char** argv) {
             auto* sb = static_cast<SharedBuffer*>(info.address);
             std::cout << "  P1: found SharedBuffer at " << sb << std::endl;
 
+            // Helper: invalidate ONLY the payload cache line (data/size/gen),
+            // NOT the mutex cache line. P1's lock()/unlock() dirty the mutex
+            // line; cc_invalidate on a dirty line would dc-civac it back to
+            // memory and clobber P0's writes. The payload line is read-only
+            // on P1's side, so dc civac on it is a pure invalidate.
+            auto invalidate_payload = [sb]() {
+                cc_invalidate(&sb->data, sizeof(SharedBuffer) -
+                              offsetof(SharedBuffer, data));
+            };
+
             // First read under spinlock (expecting gen=0)
-            cc_invalidate(sb, sizeof(SharedBuffer));
+            invalidate_payload();
             sb->mutex.lock();
             void* data = sb->data;
             size_t size = sb->size;
@@ -292,7 +317,7 @@ int main(int argc, char** argv) {
 
             // Poll generation until P0's realloc bumps it
             for (int i = 0; i < 50; ++i) {
-                cc_invalidate(sb, sizeof(SharedBuffer));
+                invalidate_payload();
                 sb->mutex.lock();
                 uint64_t g = sb->generation;
                 sb->mutex.unlock();
@@ -309,7 +334,7 @@ int main(int argc, char** argv) {
             uballoc::lookup_by_type(TYPE_SHARED_BUF);
 
             // Re-read under spinlock (expecting gen=1 with new data)
-            cc_invalidate(sb, sizeof(SharedBuffer));
+            invalidate_payload();
             sb->mutex.lock();
             data = sb->data;
             size = sb->size;
