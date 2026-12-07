@@ -172,8 +172,15 @@ inline std::atomic<bool>& cc_mode_enabled() {
 // implicit flush() calls (separate concern).
 inline void cache_writeback_inner(void* address, size_t size) {
     if (!address || size == 0) return;
-    for (size_t offset = 0; offset < size; offset += SIZE_CACHE_LINE) {
-        void* line = static_cast<char*>(address) + offset;
+    // Align start down to cache line boundary and extend end up, so that
+    // [address, address+size) is fully covered even when address is not
+    // 64B-aligned or size is not a multiple of 64.
+    uintptr_t start = reinterpret_cast<uintptr_t>(address);
+    uintptr_t end   = start + size;
+    start &= ~(static_cast<uintptr_t>(SIZE_CACHE_LINE) - 1);
+    end    = (end + SIZE_CACHE_LINE - 1) & ~(static_cast<uintptr_t>(SIZE_CACHE_LINE) - 1);
+    for (uintptr_t addr = start; addr < end; addr += SIZE_CACHE_LINE) {
+        void* line = reinterpret_cast<void*>(addr);
 #ifdef __aarch64__
         asm volatile("dc cvac, %0" : : "r" (line) : "memory");
 #endif
@@ -185,8 +192,13 @@ inline void cache_writeback_inner(void* address, size_t size) {
 
 inline void cache_invalidate_inner(void* address, size_t size) {
     if (!address || size == 0) return;
-    for (size_t offset = 0; offset < size; offset += SIZE_CACHE_LINE) {
-        void* line = static_cast<char*>(address) + offset;
+    // Align start down and end up — same rationale as cache_writeback_inner.
+    uintptr_t start = reinterpret_cast<uintptr_t>(address);
+    uintptr_t end   = start + size;
+    start &= ~(static_cast<uintptr_t>(SIZE_CACHE_LINE) - 1);
+    end    = (end + SIZE_CACHE_LINE - 1) & ~(static_cast<uintptr_t>(SIZE_CACHE_LINE) - 1);
+    for (uintptr_t addr = start; addr < end; addr += SIZE_CACHE_LINE) {
+        void* line = reinterpret_cast<void*>(addr);
 #ifdef __aarch64__
         asm volatile("dc civac, %0" : : "r" (line) : "memory");
 #endif

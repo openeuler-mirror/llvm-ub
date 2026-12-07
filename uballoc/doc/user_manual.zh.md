@@ -1592,8 +1592,10 @@ C API：`uballoc_malloc_on(size, node_index, uballoc_node_fallback_t)`、`uballo
 
 CC 段跨节点**非强一致**。写方与读方必须执行显式 cache 维护（AR-25）：
 
-- **写方**：`写数据 → uballoc_cache_writeback(ptr, len) → 发布/释放`
+- **写方**：`写数据 → 发布/释放（store 标志）→ uballoc_cache_writeback(ptr, len)`
 - **读方**：`获取（lookup）→ uballoc_cache_invalidate(ptr, len) → 读`
+
+writeback 必须在 release store 之后执行，确保新写入的发布标志随 payload 一起刷到 Point of Coherency。
 
 API 受安全门保护：对 NC 段的调用会被拒绝（返回 false）——NC 已强一致，显式维护既无必要也不安全。POSIX 上为 no-op（CC 标志在 POSIX 上是 no-op）。
 
@@ -1602,8 +1604,8 @@ API 受安全门保护：对 NC 段的调用会被拒绝（返回 false）——
 
 // 写方（P0）
 fill(buf, size, pattern);
-uballoc_cache_writeback(buf, size);   // dc cvac + dsb sy（aarch64）
-publish(buf, size, type_id);
+publish(buf, size, type_id);           // 发布指针（release store）
+uballoc_cache_writeback(buf, size);    // dc cvac + dsb sy（aarch64）—— store 之后刷
 
 // 读方（P1）
 auto info = lookup_by_type_blocking(type_id, timeout_ms);

@@ -493,6 +493,7 @@ struct Heap {
             asm volatile("dc civac, %0" : : "r"(&local.detached) : "memory");
             asm volatile("dc civac, %0" : : "r"(&local.free.dense[block.row]) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
 
         // Reclaim safety (see delete_segment race analysis): (idx, block)
@@ -572,6 +573,7 @@ struct Heap {
                 Bit pk = local.free.peek_unchecked();
                 asm volatile("dc civac, %0" : : "r"(&local.free.dense[pk.row]) : "memory");
             }
+            asm volatile("dsb sy" ::: "memory");
 #endif
             // Reclaim safety (see delete_segment race analysis):
             //  - detached==1: segment was reclaimed; purge stale head, retry
@@ -796,6 +798,7 @@ struct Heap {
             asm volatile("dc civac, %0" : : "r"(&local.owner) : "memory");
             asm volatile("dc civac, %0" : : "r"(&local.free.dense[block.row]) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
 
 #ifdef UBALLOC_RECOVER_CAS
@@ -840,6 +843,7 @@ struct Heap {
             asm volatile("dc civac, %0" : : "r"(&local_ref.class_) : "memory");
             asm volatile("dc civac, %0" : : "r"(&local_ref.owner) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         uint8_t class_raw = local_ref.class_.load(std::memory_order_relaxed);
         B class_ = B::from_index(class_raw).value_or(B());

@@ -247,6 +247,7 @@ struct Huge {
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
             asm volatile("dc civac, %0" : : "r"(hint) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         size_t start_hint = hint->load(std::memory_order_acquire);
         if (start_hint >= active) start_hint = 0;
@@ -263,6 +264,7 @@ struct Huge {
                     if (cc_mode_enabled().load(std::memory_order_relaxed)) {
                         asm volatile("dc civac, %0" : : "r"(&slots[j]) : "memory");
                     }
+            asm volatile("dsb sy" ::: "memory");
 #endif
                     uint64_t val = slots[j].load(std::memory_order_acquire);
                     if (val != 0) {
@@ -308,6 +310,11 @@ struct Huge {
                 uint64_t expected = 0;
                 if (slots[i].compare_exchange_strong(expected, desired,
                         std::memory_order_acq_rel, std::memory_order_acquire)) {
+#ifdef __aarch64__
+                    if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                        asm volatile("dc cvac, %0" : : "r"(&slots[i]) : "memory");
+                    }
+#endif
                     for (size_t j = i + 1; j < i + slot_count; ++j) {
                         slots[j].store(desired, std::memory_order_release);
 #ifdef __aarch64__
@@ -442,6 +449,7 @@ struct Huge {
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
             asm volatile("dc civac, %0" : : "r"(&slots[slot_index]) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         uint64_t val = slots[slot_index].load(std::memory_order_acquire);
         if (val == 0) {
@@ -462,6 +470,7 @@ struct Huge {
             if (cc_mode_enabled().load(std::memory_order_relaxed)) {
                 asm volatile("dc civac, %0" : : "r"(&slots[start - 1]) : "memory");
             }
+            asm volatile("dsb sy" ::: "memory");
 #endif
             uint64_t prev = slots[start - 1].load(std::memory_order_acquire);
             if (prev != val) break;
@@ -519,6 +528,7 @@ struct Huge {
             if (cc_mode_enabled().load(std::memory_order_relaxed)) {
                 asm volatile("dc civac, %0" : : "r"(&slots[slot_index]) : "memory");
             }
+            asm volatile("dsb sy" ::: "memory");
 #endif
             uint64_t val = slots[slot_index].load(std::memory_order_acquire);
             if (val == 0) return std::nullopt;
@@ -530,6 +540,7 @@ struct Huge {
                 if (cc_mode_enabled().load(std::memory_order_relaxed)) {
                     asm volatile("dc civac, %0" : : "r"(&slots[start - 1]) : "memory");
                 }
+            asm volatile("dsb sy" ::: "memory");
 #endif
                 uint64_t prev = slots[start - 1].load(std::memory_order_acquire);
                 if (prev != val) break;
@@ -555,6 +566,7 @@ struct Huge {
                     asm volatile("dc civac, %0" : : "r"(&get_slots(shared)[slot_index]) : "memory");
                     val = get_slots(shared)[slot_index].load(std::memory_order_acquire);
                 }
+            asm volatile("dsb sy" ::: "memory");
 #endif
                 if (val == 0) return std::nullopt;
                 return HugeCheckedResult{rank, offset};
@@ -581,6 +593,7 @@ struct Huge {
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
             asm volatile("dc civac, %0" : : "r"(&slots[slot_index]) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         uint64_t val = slots[slot_index].load(std::memory_order_acquire);
         if (val == 0) return SIZE_PAGE;

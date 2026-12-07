@@ -565,6 +565,7 @@ public:
             asm volatile("dc civac, %0" : : "r"(pid_addr) : "memory");
             asm volatile("dc civac, %0" : : "r"(seq_addr) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         int32_t pid = bootstrap_block_->slots[peer_rank].pid.load(
             std::memory_order_acquire);
@@ -638,6 +639,7 @@ public:
                 asm volatile("dc civac, %0" : : "r"(desc + off) : "memory");
             }
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         uint32_t ready = dir->descs[seg_idx].ready.load(std::memory_order_acquire);
         if (ready != 1u) return false;
@@ -837,6 +839,7 @@ public:
                 void* pid_addr = &bootstrap_block_->slots[i].pid;
                 asm volatile("dc civac, %0" : : "r"(pid_addr) : "memory");
             }
+            asm volatile("dsb sy" ::: "memory");
 #endif
             int32_t pid_in_slot = bootstrap_block_->slots[i].pid.load(std::memory_order_acquire);
 
@@ -1040,6 +1043,7 @@ public:
                 void* pid_addr = &bootstrap_block_->slots[i].pid;
                 asm volatile("dc civac, %0" : : "r"(pid_addr) : "memory");
             }
+            asm volatile("dsb sy" ::: "memory");
 #endif
             int32_t pid_in_slot = bootstrap_block_->slots[i].pid.load(std::memory_order_acquire);
             if (pid_in_slot == 0 || pid_in_slot == my_pid) continue;
@@ -1117,6 +1121,7 @@ public:
                 asm volatile("dc civac, %0" : : "r"(pid_addr) : "memory");
                 asm volatile("dc civac, %0" : : "r"(ready_addr) : "memory");
             }
+            asm volatile("dsb sy" ::: "memory");
 #endif
             int32_t pid_in_slot = bootstrap_block_->slots[k].pid.load(std::memory_order_acquire);
             if (pid_in_slot == 0) {
@@ -1778,6 +1783,7 @@ public:
                         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
                             asm volatile("dc civac, %0" : : "r"(&hdr->live_slab_count) : "memory");
                         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
                         if (hdr->live_slab_count.load(std::memory_order_acquire) == 0) {
                             detach_segment(b, static_cast<int>(s));
@@ -2165,6 +2171,7 @@ public:
                     void* count_addr = &dir->count;
                     asm volatile("dc civac, %0" : : "r"(count_addr) : "memory");
                 }
+            asm volatile("dsb sy" ::: "memory");
 #endif
                 uint32_t dir_count = reinterpret_cast<const volatile uint32_t*>(&dir->count)[0];
                 int current = static_cast<int>(segments_[k][b].size());
@@ -2176,6 +2183,7 @@ public:
                             asm volatile("dc civac, %0" : : "r"(desc + off) : "memory");
                         }
                     }
+            asm volatile("dsb sy" ::: "memory");
 #endif
                     if (reinterpret_cast<const volatile uint32_t*>(&dir->descs[s].ready)[0] == 1) {
                         auto res = attach_data_segment(k, b, s);
@@ -2312,6 +2320,7 @@ public:
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
             asm volatile("dc civac, %0" : : "r"(&refc[my_node_index_]) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         uint16_t before = refc[my_node_index_].load(std::memory_order_acquire);
         refc[my_node_index_].fetch_add(1, std::memory_order_acq_rel);
@@ -2334,6 +2343,7 @@ public:
             if (cc_mode_enabled().load(std::memory_order_relaxed)) {
                 asm volatile("dc civac, %0" : : "r"(&refc[my_node_index_]) : "memory");
             }
+            asm volatile("dsb sy" ::: "memory");
 #endif
             uint16_t prev = refc[my_node_index_]
                 .fetch_sub(1, std::memory_order_acq_rel);
@@ -2384,6 +2394,7 @@ public:
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
             asm volatile("dc civac, %0" : : "r"(&refc[my_node_index_]) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         uint16_t before = refc[my_node_index_].load(std::memory_order_acquire);
         refc[my_node_index_].fetch_add(1, std::memory_order_acq_rel);
@@ -2406,6 +2417,7 @@ public:
             if (cc_mode_enabled().load(std::memory_order_relaxed)) {
                 asm volatile("dc civac, %0" : : "r"(&refc[my_node_index_]) : "memory");
             }
+            asm volatile("dsb sy" ::: "memory");
 #endif
             uint16_t prev = refc[my_node_index_]
                 .fetch_sub(1, std::memory_order_acq_rel);
@@ -2496,6 +2508,7 @@ public:
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
             asm volatile("dc civac, %0" : : "r"(&refc[my_node_index_]) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         uint16_t prev = refc[my_node_index_]
             .fetch_sub(1, std::memory_order_acq_rel);

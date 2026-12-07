@@ -1597,8 +1597,10 @@ At `init()`, uballoc reads `/sys/bus/ub/ub_feature` and checks bit 3 (`Share(CC)
 
 CC segments are **not** strongly consistent across nodes. Writers and readers must perform explicit cache maintenance (AR-25):
 
-- **Writer**: `write data → uballoc_cache_writeback(ptr, len) → publish/release`
+- **Writer**: `write data → publish/release (store flag) → uballoc_cache_writeback(ptr, len)`
 - **Reader**: `acquire (lookup) → uballoc_cache_invalidate(ptr, len) → read`
+
+The writeback MUST come AFTER the release store, so the freshly-stored flag is flushed to the Point of Coherency along with the payload.
 
 The API is gated by a safety gate: calls on NC segments are rejected (returns false) — NC is strongly consistent, so explicit maintenance is unnecessary and unsafe. The API is a no-op on POSIX (CC flag is a no-op there).
 
@@ -1607,8 +1609,8 @@ The API is gated by a safety gate: calls on NC segments are rejected (returns fa
 
 // Writer (P0)
 fill(buf, size, pattern);
-uballoc_cache_writeback(buf, size);   // dc cvac + dsb sy (aarch64)
-publish(buf, size, type_id);
+publish(buf, size, type_id);           // release store (publishes pointer)
+uballoc_cache_writeback(buf, size);    // dc cvac + dsb sy (aarch64) — flush AFTER store
 
 // Reader (P1)
 auto info = lookup_by_type_blocking(type_id, timeout_ms);

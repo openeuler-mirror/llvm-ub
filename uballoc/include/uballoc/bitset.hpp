@@ -104,6 +104,7 @@ struct BitSet {
 #ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
             asm volatile("dc civac, %0" : : "r"(&dense[row]) : "memory");
+            asm volatile("dsb sy" ::: "memory");
         }
 #endif
         if (dense[row] & (1ULL << col)) {
@@ -113,16 +114,17 @@ struct BitSet {
             return;
         }
         dense[row] |= (1ULL << col);
+        count++;
+        sparse |= (1ULL << row);
         flush(&dense[row], Invalidate::No);
 #ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
             asm volatile("dc cvac, %0" : : "r"(&dense[row]) : "memory");
+            asm volatile("dc cvac, %0" : : "r"(&count) : "memory");
+            asm volatile("dc cvac, %0" : : "r"(&sparse) : "memory");
             asm volatile("dsb sy" ::: "memory");
         }
 #endif
-
-        count++;
-        sparse |= (1ULL << row);
     }
 
     void unset(Bit bit) {
@@ -132,22 +134,24 @@ struct BitSet {
 #ifdef __aarch64__
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
             asm volatile("dc civac, %0" : : "r"(&dense[row]) : "memory");
+            asm volatile("dsb sy" ::: "memory");
         }
 #endif
         assert((dense[row] & (1ULL << col)) != 0);
         dense[row] &= ~(1ULL << col);
-        flush(&dense[row], Invalidate::No);
-#ifdef __aarch64__
-        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
-            asm volatile("dc cvac, %0" : : "r"(&dense[row]) : "memory");
-            asm volatile("dsb sy" ::: "memory");
-        }
-#endif
-
         count--;
         if (dense[row] == 0) {
             sparse &= ~(1ULL << row);
         }
+        flush(&dense[row], Invalidate::No);
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            asm volatile("dc cvac, %0" : : "r"(&dense[row]) : "memory");
+            asm volatile("dc cvac, %0" : : "r"(&count) : "memory");
+            asm volatile("dc cvac, %0" : : "r"(&sparse) : "memory");
+            asm volatile("dsb sy" ::: "memory");
+        }
+#endif
     }
     
     uint64_t len() const { return count; }

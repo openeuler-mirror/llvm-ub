@@ -310,6 +310,7 @@ int main(int argc, char** argv) {
             size_t size = sb->size;
             uint64_t gen = sb->generation;
             sb->mutex.unlock();
+            cc_writeback(&sb->mutex, 64);  // clean mutex cache line so P0 sees it's unlocked
             cc_invalidate(data, size);
             bool ok = verify(data, size, 0xD0);
             std::cout << "  P1: read gen=" << gen << " size=" << size
@@ -321,6 +322,7 @@ int main(int argc, char** argv) {
                 sb->mutex.lock();
                 uint64_t g = sb->generation;
                 sb->mutex.unlock();
+                cc_writeback(&sb->mutex, 64);  // clean mutex cache line
                 if (g != gen) break;
                 usleep(100000);
             }
@@ -340,6 +342,7 @@ int main(int argc, char** argv) {
             size = sb->size;
             gen = sb->generation;
             sb->mutex.unlock();
+            cc_writeback(&sb->mutex, 64);  // clean mutex cache line
             cc_invalidate(data, size);
             ok = verify(data, size, 0xD1);
             std::cout << "  P1: re-read gen=" << gen << " size=" << size

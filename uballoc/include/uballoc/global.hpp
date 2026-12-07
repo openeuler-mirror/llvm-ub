@@ -207,6 +207,30 @@ public:
         backend_.va_reserved_ = reserved;
         backend_.heap_id_ = heap_id;
 
+        // AR-24 (c)+(d): resolve cc_default_ and set cc_mode_enabled() BEFORE
+        // claim_rank/bootstrap_join — both paths have CC cache maintenance
+        // (dc cvac/dc civac) gated by cc_mode_enabled(). If the flag is set
+        // only after claim_rank (as it was before this fix), those maintenance
+        // ops are skipped, defeating the purpose of CC mode during bootstrap.
+        {
+            typename BackendT::Config early_config;
+            const char* coh_env = std::getenv("UBALLOC_COHERENCE");
+            if (coh_env && *coh_env) {
+                std::string coh(coh_env);
+                if (coh == "cc") {
+                    early_config.cc_default_ = true;
+                } else if (coh == "nc" || coh == "NC") {
+                    early_config.cc_default_ = false;
+                } else {
+                    early_config.cc_default_ = BackendT::ShmProvider::share_cacheable_supported();
+                }
+            } else {
+                early_config.cc_default_ = BackendT::ShmProvider::share_cacheable_supported();
+            }
+            cc_mode_enabled().store(early_config.cc_default_, std::memory_order_release);
+            g_uffd_cc_mode.store(early_config.cc_default_, std::memory_order_release);
+        }
+
         int rank = backend_.claim_rank();
         if (rank < 0) {
             LOG_WARN("init: all " << MAX_PROCESSES << " slots in use");
@@ -335,7 +359,10 @@ public:
         backend_.rank_ = rank;
         backend_.total_processes_ = static_cast<int>(MAX_PROCESSES);
         backend_.config_ = config;
+        // cc_mode_enabled() was already set before claim_rank — re-affirm in
+        // case config resolved a different value (e.g. env override changed).
         cc_mode_enabled().store(config.cc_default_, std::memory_order_release);
+        g_uffd_cc_mode.store(config.cc_default_, std::memory_order_release);
         backend_.va_layout_ = va_layout;
 
         // Enable uffd BEFORE creating any device-backed mappings in the VA
@@ -2079,25 +2106,28 @@ public:
             SlabIndex<Large> idx = a.large.data->into_index(*lo);
             return slab_coherence_impl(*a.large.slabs, idx, 1);
         }
-        // Huge: same flat-slot window as node_index_of. The Huge segment's
-        // coherence lives in OUR rank's segment directory (Huge slots are
-        // flat-indexed within the owning rank's window).
-        {
-            uintptr_t off = reinterpret_cast<uintptr_t>(ptr)
-                - reinterpret_cast<uintptr_t>(a.huge.region_base);
-            if (off < MAX_HUGE_SLOTS * HugeSize::SLAB_SIZE) {
-                size_t slot = static_cast<size_t>(off / HugeSize::SLAB_SIZE);
-                size_t seg_idx = slot / HUGE_SLOTS_PER_SEGMENT;
-                if (seg_idx >= MAX_SEGMENTS) return UINT32_MAX;
-                SegmentDirectory* dir = backend_.segment_directory(rank_, 2);
-                if (!dir) return UINT32_MAX;
-                if (seg_idx >= dir->count.load(std::memory_order_acquire)) return UINT32_MAX;
-                if (dir->descs[seg_idx].ready.load(std::memory_order_acquire) != 1u)
-                    return UINT32_MAX;
-                if (dir->descs[seg_idx].crc32 != dir->descs[seg_idx].compute_checksum())
-                    return UINT32_MAX;
-                return dir->descs[seg_idx].coherence_flags;
-            }
+        // Huge: use checked_pointer_to_offset which handles cross-rank pointers
+        // (iterates all ranks' huge region bases). The segment's coherence lives
+        // in the OWNING rank's segment directory (Huge slots are flat-indexed
+        // within the owning rank's window). The old code only checked OUR rank's
+        // window — cross-rank huge pointers (e.g. P1 calling cache_invalidate on
+        // P0's published huge data) returned UINT32_MAX, and the safety gate
+        // rejected the call even though the segment is CC.
+        auto ho = a.huge.checked_pointer_to_offset(const_cast<void*>(ptr));
+        if (ho) {
+            int owner = ho->owner_pid;
+            uint64_t offset = ho->offset;
+            size_t slot = static_cast<size_t>(offset / HugeSize::SLAB_SIZE);
+            size_t seg_idx = slot / HUGE_SLOTS_PER_SEGMENT;
+            if (seg_idx >= MAX_SEGMENTS) return UINT32_MAX;
+            SegmentDirectory* dir = backend_.segment_directory(owner, 2);
+            if (!dir) return UINT32_MAX;
+            if (seg_idx >= dir->count.load(std::memory_order_acquire)) return UINT32_MAX;
+            if (dir->descs[seg_idx].ready.load(std::memory_order_acquire) != 1u)
+                return UINT32_MAX;
+            if (dir->descs[seg_idx].crc32 != dir->descs[seg_idx].compute_checksum())
+                return UINT32_MAX;
+            return dir->descs[seg_idx].coherence_flags;
         }
         return UINT32_MAX;
     }

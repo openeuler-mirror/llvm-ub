@@ -672,8 +672,12 @@ void uffd_handler_thread() {
 
 #ifdef __aarch64__
         if (g_uffd_cc_mode.load(std::memory_order_acquire)) {
-            void* layout_addr = layout;
-            asm volatile("dc civac, %0" : : "r"(layout_addr) : "memory");
+            const size_t layout_bytes =
+                offsetof(SharedLayout, crc32) + sizeof(uint32_t);
+            for (size_t off = 0; off < layout_bytes; off += SIZE_CACHE_LINE) {
+                asm volatile("dc civac, %0" : : "r"(meta_base + off) : "memory");
+            }
+            asm volatile("dsb sy" ::: "memory");
         }
 #endif
         size_t seg_dir_offset;
@@ -697,6 +701,7 @@ void uffd_handler_thread() {
             void* count_addr = &dir->count;
             asm volatile("dc civac, %0" : : "r"(count_addr) : "memory");
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         uint32_t dir_count = dir->count.load(std::memory_order_acquire);
         if (fi.s >= static_cast<int>(dir_count)) {
@@ -712,6 +717,7 @@ void uffd_handler_thread() {
                 asm volatile("dc civac, %0" : : "r"(desc + off) : "memory");
             }
         }
+            asm volatile("dsb sy" ::: "memory");
 #endif
         uint32_t seg_ready = dir->descs[fi.s].ready.load(
             std::memory_order_acquire);
