@@ -334,6 +334,7 @@ UBALLOC_HEAP_ID=myheap ./scripts/cleanup_shms_ub.sh     # 指定 heap_id
 | 变量名称 | 说明 | 默认值 | 可选值 |
 |---------|------|--------|--------|
 | `UBALLOC_HEAP_ID` | 自举共享内存的heap标识字符串；未设置时，`init`打印警告并返回（不初始化） | 空（未设置） | 任意非空字符串，如`myheap` |
+| `UBALLOC_COHERENCE` | 新建段的一致性契约。**默认由`ub_feature`探测**——`Share(CC)+`（bit 3）→ CC（可缓存）；否则 NC（强一致）。设为`cc`或`nc`可覆盖探测结果。在 Sharing(CC)+ fabric 上 NC（O_SYNC）打开会被设备驱动拒绝，因此 CC 是唯一可用的默认契约。详见[缓存一致性](#缓存一致性)。 | 由`ub_feature`探测 | `cc`/`nc` |
 | `UBALLOC_LOG_LEVEL` | 运行期日志等级（不区分大小写）；默认`error`以避免constructor(102)期间触发未初始化的iostream | `error` | `error`/`warn`/`info`/`debug`/`trace` |
 | `UBALLOC_LOG` | 编译期日志总开关；OFF时所有非致命日志编译为no-op | `ON`（CMake） | `ON`/`OFF` |
 | `UBALLOC_USE_UBSE` | 编译期后端选择；ON采用UBShmProvider，OFF采用PosixShmProvider | `ON`（CMake） | `ON`/`OFF` |
@@ -1563,6 +1564,59 @@ C API：`uballoc_malloc_on(size, node_index, uballoc_node_fallback_t)`、`uballo
 ### 测试
 
 `tests/unit/test_malloc_on.cpp` —— POSIX 自动化子集 + 双节点 UBSE 手工用例（`UBALLOC_ROLE=P0|P1`）。
+
+---
+
+## 缓存一致性
+
+### 概述
+
+跨节点共享内存段在创建时显式选择一致性契约——**CC**（可缓存）或 **NC**（强一致，`O_SYNC`）。契约为 heap 级（同一 heap 的所有段使用同一契约），并按段记录在 `SegmentDescriptor.coherence_flags` 中，使借用方始终匹配出借方的实际 backing。
+
+### 默认：由 `ub_feature` 探测
+
+`init()` 时 uballoc 读取 `/sys/bus/ub/ub_feature`，检查 bit 3（`Share(CC)+`）：
+
+- **`Share(CC)+`** → 默认 CC。在 Sharing(CC)+ fabric 上 NC（`O_SYNC`）打开会被设备驱动拒绝，因此 CC 是唯一可用契约，**应用无需设置任何环境变量**。
+- **`Share(CC)−`** → 默认 NC（仅 NC 可用；CC 创建由 provider 优雅降级为 NC）。
+
+### 覆盖：`UBALLOC_COHERENCE`
+
+| 取值 | 效果 |
+|------|------|
+| `cc` | 强制 CC（跳过探测；可用于测试） |
+| `nc` | 强制 NC（覆盖 `Share(CC)+` 探测——注意：在 Sharing(CC)+ fabric 上 NC 打开会失败） |
+| 未设置 | 使用探测默认值 |
+
+### CC 模式：应用手动 cache 维护
+
+CC 段跨节点**非强一致**。写方与读方必须执行显式 cache 维护（AR-25）：
+
+- **写方**：`写数据 → uballoc_cache_writeback(ptr, len) → 发布/释放`
+- **读方**：`获取（lookup）→ uballoc_cache_invalidate(ptr, len) → 读`
+
+API 受安全门保护：对 NC 段的调用会被拒绝（返回 false）——NC 已强一致，显式维护既无必要也不安全。POSIX 上为 no-op（CC 标志在 POSIX 上是 no-op）。
+
+```c
+#include <uballoc.h>
+
+// 写方（P0）
+fill(buf, size, pattern);
+uballoc_cache_writeback(buf, size);   // dc cvac + dsb sy（aarch64）
+publish(buf, size, type_id);
+
+// 读方（P1）
+auto info = lookup_by_type_blocking(type_id, timeout_ms);
+uballoc_cache_invalidate(info.address, info.size);  // dc civac + dsb sy
+verify(info.address, info.size, pattern);
+```
+
+粒度为 64 字节 cache line。共享缓冲区结构应将对端会修改的字段（如自旋锁）与只读 payload 字段分到不同 cache line，避免 false-sharing 写回覆盖对端的写。
+
+### 测试
+
+- `tests/unit/test_ar24_coherence.cpp` —— CC 段创建 + 描述符一致性属性（含 fabric-gated 跨节点用例 AR24-4/AR24-5）。
+- `tests/unit/test_ar25_cache_maintenance.cpp` —— 公开 API + 安全门（AR25-1~4 POSIX）。
 
 ---
 

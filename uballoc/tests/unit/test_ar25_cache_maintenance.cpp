@@ -52,10 +52,17 @@ static const char* kHeapId = "ar25-cache";
 // NOT crash and does NOT emit cache instructions. This is the POSIX
 // "no-op/passthrough" semantic: the call is safe, the gate fires, and no
 // hardware cache maintenance is performed.
+//
+// On UBSE with Share(CC)+ fabric, ub_feature probing now defaults to CC
+// (AR-24 (d) commit 7f6cd2d). This test verifies the NC-rejection path, so
+// it forces NC via UBALLOC_COHERENCE=nc (overriding the probe). On POSIX
+// the env is a no-op (POSIX is always NC regardless), so the test is
+// equivalent on both backends.
 static void test_posix_equivalence() {
     std::cout << "[AR25-1] POSIX equivalence: API callable, gate rejects NC..." << std::endl;
 
     ar_set_heap_id(kHeapId);
+    ::setenv("UBALLOC_COHERENCE", "nc", 1);  // force NC (override ub_feature probe)
     ar_pre_case_cleanup(kHeapId);
     ar_parent_init();
 
@@ -89,16 +96,17 @@ static void test_posix_equivalence() {
 }
 
 // AR-25 (b): NC segment rejection on the default heap. Whether on POSIX
-// (always NC) or UBSE-without-Share(CC) (CC degrades to NC, see AR-24 (d)),
-// the default heap's segments are NC. The safety gate MUST reject
-// writeback/invalidate on them. This is the node-killer lesson: flushing
-// NC cross-node segments is unsafe and unnecessary.
+// (always NC) or UBSE-forced-NC (UBALLOC_COHERENCE=nc overrides the
+// ub_feature Share(CC)+ probe, see AR-24 (d) commit 7f6cd2d), the heap's
+// segments are NC. The safety gate MUST reject writeback/invalidate on
+// them. This is the node-killer lesson: flushing NC cross-node segments
+// is unsafe and unnecessary.
 static void test_nc_segment_rejected() {
     std::cout << "[AR25-2] NC segment rejection (default heap, no UBALLOC_COHERENCE=cc)..." << std::endl;
 
     ar_set_heap_id(kHeapId);
-    // Ensure no UBALLOC_COHERENCE so the heap is the default NC.
-    ::unsetenv("UBALLOC_COHERENCE");
+    // Force NC: overrides the ub_feature Share(CC)+ probe on UBSE.
+    ::setenv("UBALLOC_COHERENCE", "nc", 1);
     ar_pre_case_cleanup(kHeapId);
     ar_parent_init();
 
@@ -183,7 +191,10 @@ static void test_composition_with_publish() {
     std::cout << "[AR25-4] composition with publish/registry..." << std::endl;
 
     ar_set_heap_id(kHeapId);
-    ::unsetenv("UBALLOC_COHERENCE");
+    // Force NC: this test verifies the gate fires on published NC segments.
+    // On UBSE Share(CC)+ fabrics the default is now CC (AR-24 (d) commit
+    // 7f6cd2d), so unsetenv alone would NOT give NC. Force it explicitly.
+    ::setenv("UBALLOC_COHERENCE", "nc", 1);
     ar_pre_case_cleanup(kHeapId);
     ar_parent_init();
 

@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 
 #include "ubse/ubs_engine_mem.h"
@@ -24,6 +25,33 @@ struct UBShmProvider {
     static constexpr bool is_single_node = false;
     static constexpr size_t min_shm_size = 4 * 1024 * 1024;
     static constexpr size_t shm_size_granularity = 2 * 1024 * 1024;
+
+    // AR-24 (d): feature-bit probing. uballoc uses the Share mechanism, so
+    // Share(CC)+ (bit 3 of /sys/bus/ub/ub_feature) is the relevant capability
+    // bit. When set, the fabric supports cacheable cross-node Share mappings
+    // and CC is the correct default (NC O_SYNC opens are rejected by the device
+    // driver on Sharing(CC)+ fabrics — see AR-24 commit 44e8be1). When clear,
+    // only NC is usable and CC is degraded to NC by the provider.
+    //
+    // /sys/bus/ub/ub_feature is a hex bitmask; the textual lines after the
+    // hex value name each bit. Bit 3 = "UB Memory Sharing(Cacheable)+".
+    static constexpr const char* UB_FEATURE_PATH = "/sys/bus/ub/ub_feature";
+    static constexpr uint64_t UB_FEATURE_SHARE_CC_BIT = 1ULL << 3;  // 0x8
+
+    static bool share_cacheable_supported() {
+        FILE* fp = std::fopen(UB_FEATURE_PATH, "r");
+        if (!fp) return false;
+        char buf[64];
+        const char* r = std::fgets(buf, sizeof(buf), fp);
+        std::fclose(fp);
+        if (!r) return false;
+        // Parse the leading hex value (e.g. "0x000000000000000f").
+        uint64_t v = 0;
+        if (std::sscanf(buf, "%llx", reinterpret_cast<unsigned long long*>(&v)) != 1) {
+            return false;
+        }
+        return (v & UB_FEATURE_SHARE_CC_BIT) != 0;
+    }
 
     // Cached local node slot_id (R7). Set once in provider_init() via
     // ubs_topo_node_local_get. Used by shm_is_unreferenced (§5a) to filter

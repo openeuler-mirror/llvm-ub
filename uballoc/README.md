@@ -21,6 +21,10 @@
 - **ARMv8.1 LSE 原子指令**：编译期开关
 - **崩溃恢复**：可检测 CAS、状态日志、缓存刷新
 - **多线程**：每线程分配器，跨线程释放
+- **可缓存（CC）跨节点映射**：在 Sharing(CC)+ fabric 上（由 `ub_feature` 探测），
+  默认创建可缓存段；应用通过显式 cache 维护（`uballoc_cache_writeback` /
+  `uballoc_cache_invalidate`）保证跨节点一致性（AR-24/AR-25）。可通过
+  `UBALLOC_COHERENCE=cc|nc` 覆盖。
 
 ## 构建
 
@@ -59,6 +63,7 @@ cmake -B build && cmake --build build
 ```bash
 # 每个节点上设置相同的 UBALLOC_HEAP_ID —— 用于选取引导 PID 表
 export UBALLOC_HEAP_ID=myheap
+# CC 模式由 ub_feature 自动探测；设 UBALLOC_COHERENCE=cc|nc 可覆盖
 ```
 
 ```cpp

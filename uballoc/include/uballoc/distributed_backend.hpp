@@ -38,17 +38,18 @@ struct DistributedConfig {
     std::array<size_t, MAX_PROCESSES> slab_count_small;
     std::array<size_t, MAX_PROCESSES> slab_count_large;
     std::array<size_t, MAX_PROCESSES> huge_slots;
-    // AR-24: heap-level coherence switch (UBALLOC_COHERENCE=cc). When true,
-    // new data segments are created cacheable (UBS_MEM_FLAG_CACHEABLE) and
-    // borrowers attach without O_SYNC. P0 reads the env var and broadcasts
-    // the value to all ranks via this struct, so the setting is heap-wide
-    // uniform — exactly the v1 granularity AR.md AR-24 (c) recommends
+    // AR-24 (c)+(d): heap-level coherence switch. Default is set by feature-
+    // bit probing (ShmProvider::share_cacheable_supported, ub_feature bit 3
+    // = Share(CC)+): Sharing(CC)+ → true (CC), Sharing(CC)− → false (NC).
+    // UBALLOC_COHERENCE env overrides the probe (cc/nc). P0 broadcasts the
+    // resolved value to all ranks via this struct, so the setting is heap-
+    // wide uniform — exactly the v1 granularity AR.md AR-24 (c) recommends
     // ("heap-level switch recommended for v1; segments are the flag carrier,
-    // avoiding shared-layout upheaval"). Metadata segments are always NC
-    // (control plane); only DATA_* segments honor cc_default_. Defaults to
-    // false (NC) — opt-in only. The EFFECTIVE per-segment coherence is
-    // recorded in SegmentDescriptor.coherence_flags so borrowers always
-    // match the real backing even when a CC create degraded to NC.
+    // avoiding shared-layout upheaval"). Metadata segments follow cc_default_
+    // too (on Sharing(CC)+ fabrics a NC O_SYNC open is rejected by the device
+    // driver, so metadata must be CC). The EFFECTIVE per-segment coherence is
+    // recorded in SegmentDescriptor.coherence_flags so borrowers always match
+    // the real backing even when a CC create degraded to NC.
     bool cc_default_ = false;
 };
 
@@ -712,13 +713,19 @@ public:
         std::string name = ShmProviderT::bootstrap_shm_name(heap_id);
         const size_t effective_size = round_up_shm_size(BOOTSTRAP_SIZE);
 
-        // AR-24: read CC mode from env here (bootstrap_join runs before
-        // config_ is set, so we can't use config_.cc_default_ yet).
+        // AR-24 (c)+(d): determine CC mode for bootstrap shm. bootstrap_join
+        // runs before config_ is set, so replicate the same logic as
+        // GlobalAllocator::init: UBALLOC_COHERENCE env overrides; otherwise
+        // probe ub_feature Share(CC)+ for the default.
         bool cc = false;
         const char* coh_env = std::getenv("UBALLOC_COHERENCE");
         if (coh_env && *coh_env) {
             std::string coh(coh_env);
             if (coh == "cc") cc = true;
+            else if (coh == "nc" || coh == "NC") cc = false;
+            else cc = ShmProviderT::share_cacheable_supported();  // unrecognized
+        } else {
+            cc = ShmProviderT::share_cacheable_supported();
         }
 
         bool is_p0 = false;
@@ -1395,8 +1402,9 @@ public:
 
         int seg_idx = static_cast<int>(segments_[rank_][bracket].size());
 
-        // AR-24: heap-level coherence switch — new data segments are created
-        // cacheable when config_.cc_default_ is set. (Metadata is always NC.)
+        // AR-24 (c)+(d): heap-level coherence switch — new data segments are
+        // created cacheable when config_.cc_default_ is set (default per
+        // ub_feature probe; see Config::cc_default_ for the full contract).
         // cc_effective reports the REAL coherence after the provider's
         // graceful-fallback decision; we record it in the SegmentDescriptor
         // so borrowers always match the actual backing (CC vs NC open).

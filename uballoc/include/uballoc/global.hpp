@@ -254,27 +254,59 @@ public:
             config.slab_count_large[k] = 0;
             config.huge_slots[k] = 0;
         }
-        // AR-24: heap-level coherence switch. P0 reads UBALLOC_COHERENCE
-        // and broadcasts via config.cc_default_ so every rank agrees on
-        // the coherence contract for new data segments (heap-wide uniform
-        // — the v1 granularity per AR.md AR-24 (c)). Metadata segments
-        // always stay NC. Any non-"cc" value (including unset) leaves the
-        // historical NC default; an unrecognized value is warned but NOT
-        // fatal — NC is the safe default.
-        const char* coh_env = std::getenv("UBALLOC_COHERENCE");
-        if (coh_env && *coh_env) {
-            std::string coh(coh_env);
-            if (coh == "cc") {
-                config.cc_default_ = true;
-                LOG_INFO("AR-24: UBALLOC_COHERENCE=cc — new segments "
-                         "(metadata + data + registry) will be created cacheable (CC). "
-                         "Read-mostly contract applies (see AR-25).");
-            } else if (coh == "nc" || coh == "NC") {
-                config.cc_default_ = false;
+        // AR-24 (c)+(d): heap-level coherence switch. The default is determined
+        // by feature-bit probing: on Sharing(CC)+ fabrics (ub_feature bit 3 set,
+        // see ShmProvider::share_cacheable_supported), CC is the correct default
+        // — NC (O_SYNC) opens are rejected by the device driver on Sharing(CC)+
+        // fabrics, so the application has no choice but CC. On Sharing(CC)−
+        // fabrics, NC is the default (only NC is usable; CC degrades to NC).
+        //
+        // UBALLOC_COHERENCE env is a MANDATORY OVERRIDE on top of the probed
+        // default:
+        //   UBALLOC_COHERENCE=cc  → force CC (skip probe; useful for testing)
+        //   UBALLOC_COHERENCE=nc  → force NC (override a Sharing(CC)+ probe)
+        //   unset                 → use the probed default
+        //
+        // P0 broadcasts the resolved cc_default_ via config so every rank
+        // agrees on the coherence contract for new segments (heap-wide
+        // uniform — the v1 granularity per AR.md AR-24 (c)). Metadata
+        // segments follow cc_default_ (see create_own_regions); on
+        // Sharing(CC)+ fabrics a NC (O_SYNC) open is rejected by the device
+        // driver, so metadata must be CC to allow cross-node attach.
+        {
+            const char* coh_env = std::getenv("UBALLOC_COHERENCE");
+            if (coh_env && *coh_env) {
+                std::string coh(coh_env);
+                if (coh == "cc") {
+                    config.cc_default_ = true;
+                    LOG_INFO("AR-24: UBALLOC_COHERENCE=cc (override) — new segments "
+                             "(metadata + data + registry) will be created cacheable (CC). "
+                             "Read-mostly contract applies (see AR-25).");
+                } else if (coh == "nc" || coh == "NC") {
+                    config.cc_default_ = false;
+                    LOG_INFO("AR-24: UBALLOC_COHERENCE=nc (override) — new segments "
+                             "will be created NC. Note: on Sharing(CC)+ fabrics the NC "
+                             "(O_SYNC) open may be rejected by the device driver.");
+                } else {
+                    LOG_WARN("AR-24: UBALLOC_COHERENCE='" << coh
+                             << "' unrecognized (expected 'cc' or 'nc'), "
+                             << "falling back to probed default");
+                    config.cc_default_ = BackendT::ShmProvider::share_cacheable_supported();
+                }
             } else {
-                LOG_WARN("AR-24: UBALLOC_COHERENCE='" << coh
-                         << "' unrecognized (expected 'cc' or 'nc'), "
-                         << "defaulting to NC");
+                // No env override: probe ub_feature for the default.
+                bool probed = BackendT::ShmProvider::share_cacheable_supported();
+                config.cc_default_ = probed;
+                if (probed) {
+                    LOG_INFO("AR-24: ub_feature Share(CC)+ detected — new segments "
+                             "(metadata + data + registry) will be created cacheable (CC). "
+                             "Read-mostly contract applies (see AR-25). "
+                             "(Set UBALLOC_COHERENCE=nc to override.)");
+                } else {
+                    LOG_INFO("AR-24: ub_feature Share(CC)- detected — new segments "
+                             "will be created NC (strongly consistent). "
+                             "(Set UBALLOC_COHERENCE=cc to override.)");
+                }
             }
         }
 

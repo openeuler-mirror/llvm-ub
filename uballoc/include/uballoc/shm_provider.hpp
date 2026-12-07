@@ -321,6 +321,11 @@ struct PosixShmProvider {
     static constexpr size_t min_shm_size = 0;
     static constexpr size_t shm_size_granularity = SIZE_PAGE;
 
+    // AR-24 (d): feature-bit probing. POSIX is single-node (no UBSE fabric),
+    // so Share(CC)+ is N/A — always false. CC is a no-op on POSIX anyway
+    // (equivalence), so the default cc_default_ stays false (NC).
+    static bool share_cacheable_supported() { return false; }
+
     static void provider_init() {}
 
     // Bootstrap shm name (POSIX convention: leading "/").

@@ -334,6 +334,7 @@ As shown in [**Table 3** uballoc environment variables](#uballoc-environment-var
 | Variable | Description | Default | Options |
 |---------|------|--------|--------|
 | `UBALLOC_HEAP_ID` | Heap identifier string for the bootstrap shared memory; if unset, `init` prints a warning and returns (no initialization) | empty (unset) | any non-empty string, e.g. `myheap` |
+| `UBALLOC_COHERENCE` | Cache coherence contract for new segments. **Default: probed from `ub_feature`** — `Share(CC)+` (bit 3) → CC (cacheable); otherwise NC (strongly consistent). Set to `cc` or `nc` to override the probe. On Sharing(CC)+ fabrics NC (O_SYNC) opens are rejected by the device driver, so CC is the only working default. See [Cache Coherence](#cache-coherence). | probed from `ub_feature` | `cc`/`nc` |
 | `UBALLOC_LOG_LEVEL` | Runtime log level (case-insensitive); default `error` to avoid triggering uninitialized iostream during constructor(102) | `error` | `error`/`warn`/`info`/`debug`/`trace` |
 | `UBALLOC_LOG` | Compile-time logging master switch; OFF compiles all non-fatal logs to no-ops | `ON` (CMake) | `ON`/`OFF` |
 | `UBALLOC_USE_UBSE` | Compile-time backend selection; ON uses UBShmProvider, OFF uses PosixShmProvider | `ON` (CMake) | `ON`/`OFF` |
@@ -1568,6 +1569,59 @@ Cache behavior is **location-based**: processes on the backing node access the m
 ### Tests
 
 `tests/unit/test_malloc_on.cpp` — automated POSIX subset plus a two-node UBSE manual recipe (`UBALLOC_ROLE=P0|P1`).
+
+---
+
+## Cache Coherence
+
+### Overview
+
+Cross-node shared memory segments are created with an explicit coherence contract — **CC** (cacheable) or **NC** (strongly consistent, `O_SYNC`). The contract is heap-wide (all segments of a heap use the same contract) and recorded per-segment in `SegmentDescriptor.coherence_flags` so borrowers always match the lender's backing.
+
+### Default: probed from `ub_feature`
+
+At `init()`, uballoc reads `/sys/bus/ub/ub_feature` and checks bit 3 (`Share(CC)+`):
+
+- **`Share(CC)+`** → CC is the default. On Sharing(CC)+ fabrics NC (`O_SYNC`) opens are rejected by the device driver, so CC is the only working contract. The application does **not** need to set any environment variable.
+- **`Share(CC)−`** → NC is the default (only NC is usable; CC creates are gracefully degraded to NC by the provider).
+
+### Override: `UBALLOC_COHERENCE`
+
+| Value | Effect |
+|-------|--------|
+| `cc`  | Force CC (skip the probe; useful for testing) |
+| `nc`  | Force NC (override a `Share(CC)+` probe — note: NC opens may fail on Sharing(CC)+ fabrics) |
+| unset | Use the probed default |
+
+### CC mode: application-managed cache maintenance
+
+CC segments are **not** strongly consistent across nodes. Writers and readers must perform explicit cache maintenance (AR-25):
+
+- **Writer**: `write data → uballoc_cache_writeback(ptr, len) → publish/release`
+- **Reader**: `acquire (lookup) → uballoc_cache_invalidate(ptr, len) → read`
+
+The API is gated by a safety gate: calls on NC segments are rejected (returns false) — NC is strongly consistent, so explicit maintenance is unnecessary and unsafe. The API is a no-op on POSIX (CC flag is a no-op there).
+
+```c
+#include <uballoc.h>
+
+// Writer (P0)
+fill(buf, size, pattern);
+uballoc_cache_writeback(buf, size);   // dc cvac + dsb sy (aarch64)
+publish(buf, size, type_id);
+
+// Reader (P1)
+auto info = lookup_by_type_blocking(type_id, timeout_ms);
+uballoc_cache_invalidate(info.address, info.size);  // dc civac + dsb sy
+verify(info.address, info.size, pattern);
+```
+
+Granularity is the 64-byte cache line. Shared-buffer structures should separate fields that a peer mutates (e.g., a spinlock) from read-only payload fields into different cache lines to avoid false-sharing writebacks clobbering peer writes.
+
+### Tests
+
+- `tests/unit/test_ar24_coherence.cpp` — CC segment creation + descriptor coherence attribute (fabric-gated cross-node recipes AR24-4/AR24-5).
+- `tests/unit/test_ar25_cache_maintenance.cpp` — public API + safety gate (AR25-1~4 POSIX).
 
 ---
 

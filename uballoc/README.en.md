@@ -25,6 +25,11 @@ C++17 shared memory allocator for multi-process, multi-node deployments on ARMv8
 - **ARMv8.1 LSE atomics**: compile-time toggleable
 - **Crash recovery**: detectable CAS, state logging, cache flush
 - **Multi-threaded**: per-thread allocators, cross-thread free
+- **Cacheable (CC) cross-node mapping**: on Sharing(CC)+ fabrics (probed from
+  `ub_feature`), segments are created cacheable by default; the application
+  performs explicit cache maintenance (`uballoc_cache_writeback` /
+  `uballoc_cache_invalidate`) for cross-node coherence (AR-24/AR-25). Override
+  with `UBALLOC_COHERENCE=cc|nc`.
 
 ## Build
 
@@ -63,6 +68,7 @@ cmake -B build && cmake --build build
 ```bash
 # Same UBALLOC_HEAP_ID on every node — picks the bootstrap PID table
 export UBALLOC_HEAP_ID=myheap
+# CC mode is auto-detected from ub_feature; set UBALLOC_COHERENCE=cc|nc to override
 ```
 
 ```cpp
