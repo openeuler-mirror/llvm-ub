@@ -745,9 +745,7 @@ struct Heap {
 
         SlabLocal<B>& local = slabs->local(idx);
 
-        uint16_t expected = id.internal();
-        if (local.owner.compare_exchange_strong(expected, expected,
-                std::memory_order_acquire, std::memory_order_relaxed)) {
+        if (local.owner.load(std::memory_order_acquire) == id.internal()) {
             free_local(id, idx, offset);
         } else {
             free_remote(id, idx);
