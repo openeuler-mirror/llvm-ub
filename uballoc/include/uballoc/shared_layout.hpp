@@ -32,7 +32,7 @@ struct SharedLayout {
     // Bumped 9→10 by AR-19: provider_node field added to SegmentDescriptor,
     // changing the binary layout and CRC span. Mixed-version processes
     // on the same heap would misread segment metadata.
-    static constexpr uint32_t LAYOUT_VERSION = 11;
+    static constexpr uint32_t LAYOUT_VERSION = 12;
 
     uint64_t magic;
     uint32_t layout_version;

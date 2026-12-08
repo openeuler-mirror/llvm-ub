@@ -503,8 +503,7 @@ struct Heap {
 
         // Track bytes allocated to app
         if (uballoc::reclaim_stats_enabled().load(std::memory_order_relaxed)) {
-            uballoc::stats_allocated_to_app().fetch_add(
-                class_.size(), std::memory_order_relaxed);
+            uballoc::add_app_bytes_allocated(id.get(), class_.size());
         }
 
         assert((local.free.dense[block.row] & (1ULL << block.col)) != 0);
@@ -773,8 +772,7 @@ struct Heap {
 
         // Track bytes freed from app
         if (uballoc::reclaim_stats_enabled().load(std::memory_order_relaxed)) {
-            uballoc::stats_freed_from_app().fetch_add(
-                class_.size(), std::memory_order_relaxed);
+            uballoc::add_app_bytes_freed(id.get(), class_.size());
         }
 
         SlabLocal<B>& local = slabs->local(idx);
@@ -822,8 +820,7 @@ struct Heap {
 
         // Track bytes freed from app (remote free path)
         if (class_.size() > 0 && uballoc::reclaim_stats_enabled().load(std::memory_order_relaxed)) {
-            uballoc::stats_freed_from_app().fetch_add(
-                class_.size(), std::memory_order_relaxed);
+            uballoc::add_app_bytes_freed(id.get(), class_.size());
         }
 
         auto& remote = slabs->remote(idx);

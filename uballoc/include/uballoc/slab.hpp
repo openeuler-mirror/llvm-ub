@@ -36,8 +36,8 @@ struct SlabLocal {
     std::atomic<uint32_t> next;
     std::atomic<uint16_t> owner;
     std::atomic<uint8_t> class_;
-    typename B::BitSetType free;
     std::atomic<uint8_t> detached;
+    typename B::BitSetType free;
 
     std::optional<ThreadId> get_owner() {
         uint16_t o = owner.load(std::memory_order_relaxed);
@@ -103,6 +103,11 @@ struct SlabLocal {
         }
     }
 };
+
+static_assert(offsetof(SlabLocal<Small>, detached) + SIZE_CACHE_LINE <= sizeof(SlabLocal<Small>),
+              "SlabLocal::detached must not share a cache line with the next slab");
+static_assert(offsetof(SlabLocal<Large>, detached) + SIZE_CACHE_LINE <= sizeof(SlabLocal<Large>),
+              "SlabLocal::detached must not share a cache line with the next slab");
 
 template<typename B>
 struct SlabRemote {

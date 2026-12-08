@@ -1892,8 +1892,8 @@ public:
         stats.total_returned_count = total_returned_count_;
         stats.requested_from_os_bytes = requested_from_os_bytes_;
         stats.returned_to_os_bytes = returned_to_os_bytes_;
-        stats.allocated_to_app_bytes = uballoc::stats_allocated_to_app().load(std::memory_order_relaxed);
-        stats.freed_from_app_bytes = uballoc::stats_freed_from_app().load(std::memory_order_relaxed);
+        stats.allocated_to_app_bytes = uballoc::stats_allocated_to_app();
+        stats.freed_from_app_bytes = uballoc::stats_freed_from_app();
         uint64_t held = (stats.requested_from_os_bytes >= stats.returned_to_os_bytes)
             ? (stats.requested_from_os_bytes - stats.returned_to_os_bytes) : 0;
         uint64_t in_use = (stats.allocated_to_app_bytes >= stats.freed_from_app_bytes)

@@ -7,6 +7,8 @@
 #include <atomic>
 #include <type_traits>
 
+#include "thread.hpp"
+
 namespace uballoc {
 
 constexpr size_t SIZE_CACHE_LINE = 64;
@@ -135,22 +137,64 @@ struct ReturnStats {
     double fragmentation_ratio = 0.0;
 };
 
-// Global atomic counters for hot-path byte tracking.
-// heap.hpp (templated on B=Small/Large) can't access BackendT members,
-// so these are global — same pattern as grow_fn_small()/reclaim_fn_small().
+// Byte counters for hot-path tracking, sharded by thread id so that
+// threads do not write the same cache line. heap.hpp (templated on
+// B=Small/Large) can't access BackendT members, so these are free
+// functions — same pattern as grow_fn_small()/reclaim_fn_small().
 inline std::atomic<bool>& reclaim_stats_enabled() {
     static std::atomic<bool> enabled{true};
     return enabled;
 }
 
-inline std::atomic<uint64_t>& stats_allocated_to_app() {
-    static std::atomic<uint64_t> v{0};
-    return v;
+constexpr size_t APP_BYTES_SHARDS = MAX_NUM_CORES;
+
+struct alignas(SIZE_CACHE_LINE) AppBytesShard {
+    std::atomic<uint64_t> allocated{0};
+    std::atomic<uint64_t> freed{0};
+};
+
+inline AppBytesShard* app_bytes_shards() {
+    static AppBytesShard shards[APP_BYTES_SHARDS];
+    return shards;
 }
 
-inline std::atomic<uint64_t>& stats_freed_from_app() {
-    static std::atomic<uint64_t> v{0};
-    return v;
+inline AppBytesShard& app_bytes_shard(uint16_t thread_id) {
+    return app_bytes_shards()[thread_id % APP_BYTES_SHARDS];
+}
+
+inline void add_app_bytes_allocated(uint16_t thread_id, uint64_t bytes) {
+    AppBytesShard& shard = app_bytes_shard(thread_id);
+    shard.allocated.store(shard.allocated.load(std::memory_order_relaxed) + bytes,
+                          std::memory_order_relaxed);
+}
+
+inline void add_app_bytes_freed(uint16_t thread_id, uint64_t bytes) {
+    AppBytesShard& shard = app_bytes_shard(thread_id);
+    shard.freed.store(shard.freed.load(std::memory_order_relaxed) + bytes,
+                      std::memory_order_relaxed);
+}
+
+inline uint64_t stats_allocated_to_app() {
+    uint64_t total = 0;
+    for (size_t i = 0; i < APP_BYTES_SHARDS; ++i) {
+        total += app_bytes_shards()[i].allocated.load(std::memory_order_relaxed);
+    }
+    return total;
+}
+
+inline uint64_t stats_freed_from_app() {
+    uint64_t total = 0;
+    for (size_t i = 0; i < APP_BYTES_SHARDS; ++i) {
+        total += app_bytes_shards()[i].freed.load(std::memory_order_relaxed);
+    }
+    return total;
+}
+
+inline void reset_stats_app_bytes() {
+    for (size_t i = 0; i < APP_BYTES_SHARDS; ++i) {
+        app_bytes_shards()[i].allocated.store(0, std::memory_order_relaxed);
+        app_bytes_shards()[i].freed.store(0, std::memory_order_relaxed);
+    }
 }
 
 enum class Invalidate { No, Yes };

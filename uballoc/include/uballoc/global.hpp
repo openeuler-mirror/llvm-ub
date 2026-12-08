@@ -1025,8 +1025,7 @@ public:
         reclaim_creator_pid_ = 0;  // clear so init() won't misdetect fork-child
         // Reset global stats counters so re-init starts fresh.
         uballoc::reclaim_stats_enabled().store(true, std::memory_order_relaxed);
-        uballoc::stats_allocated_to_app().store(0, std::memory_order_relaxed);
-        uballoc::stats_freed_from_app().store(0, std::memory_order_relaxed);
+        uballoc::reset_stats_app_bytes();
         affinity_mode().store(static_cast<size_t>(AffinityMode::Strict),
                               std::memory_order_release);
 
