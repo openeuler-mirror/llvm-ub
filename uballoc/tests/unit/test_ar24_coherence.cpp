@@ -385,6 +385,9 @@ void ar24_5_p0_writer() {
     unsigned char* bytes = static_cast<unsigned char*>(p);
     for (size_t i = 0; i < 256; ++i) bytes[i] = static_cast<unsigned char>(0x24 | (i & 0x0F));
 
+    // CC mode: writeback so cross-node reader sees the data.
+    uballoc::cache_writeback(p, 256);
+
     assert(uballoc::publish(p, 256, kCrossTid) >= 0);
     cross_signal("published");
 
@@ -424,13 +427,25 @@ void ar24_5_p1_reader() {
         ::sleep(1);
     }
 
-    if (got_skip || !found_publish) {
-        std::cout << "  [P1] SKIP (" << (got_skip ? "P0 reported fabric Share(Cacheable)-"
-                                                   : "P0 publish timeout") << ")." << std::endl;
+    if (got_skip) {
+        std::cout << "  [P1] SKIP (P0 reported fabric Share(Cacheable)-)." << std::endl;
         uballoc::reset();
         ::unsetenv("UBALLOC_COHERENCE");
         ar_pre_case_cleanup(kCrossHeap);
-        return;
+        return;  // skip is not a failure
+    }
+    if (!found_publish) {
+        std::cerr << "  [P1] FAIL: P0 publish timeout after " << kCrossPollSecs
+                  << "s — P0 did not publish type " << kCrossTid << std::endl;
+        cross_signal("done");  // unblock P0 in case it's waiting
+        uballoc::reset();
+        ::unsetenv("UBALLOC_COHERENCE");
+        ar_pre_case_cleanup(kCrossHeap);
+        cross_clear_marker("done");
+        cross_clear_marker("published");
+        cross_clear_marker("skip");
+        // Use _exit to avoid C++ destructors that may touch shm.
+        _exit(1);
     }
 
     // P0 published a CC segment. Verify it's on a remote node (not P1's local).
@@ -482,10 +497,34 @@ void ar24_5_p1_reader() {
     assert(any_cc && "P1: P0's published segment must be CC (P0 confirmed CC)");
     std::cout << "  [P1] segment coherence_flags=CC (via P0's metadata) — OK" << std::endl;
 
+    // Read P0's published data with CC cache maintenance.
+    // CC mode: invalidate before reading so we get fresh data from PoC.
+    uballoc::cache_invalidate(info.address, 256);
+    unsigned char* data = static_cast<unsigned char*>(info.address);
+    bool data_ok = true;
+    for (size_t i = 0; i < 256; ++i) {
+        unsigned char expected = static_cast<unsigned char>(0x24 | (i & 0x0F));
+        if (data[i] != expected) {
+            std::cerr << "  [P1] DATA MISMATCH at offset " << i
+                      << ": got 0x" << std::hex << (int)data[i]
+                      << " expected 0x" << (int)expected << std::dec << std::endl;
+            data_ok = false;
+            break;
+        }
+    }
+    assert(data_ok && "P1: P0's published data must match the expected pattern");
+    std::cout << "  [P1] data verified (256 bytes, pattern 0x24|idx) — OK" << std::endl;
+
     cross_signal("done");
     uballoc::reset();
     ::unsetenv("UBALLOC_COHERENCE");
     ar_pre_case_cleanup(kCrossHeap);
+    // P1 also clears the marker shms (ar24-ack heap) it created.
+    // P0 clears them too, but in a timeout/failure path P1 may exit
+    // before P0 reaches its cleanup, leaving markers behind.
+    cross_clear_marker("done");
+    cross_clear_marker("published");
+    cross_clear_marker("skip");
 }
 
 }  // anonymous namespace
@@ -509,6 +548,9 @@ int main() {
         if (is_p1) {
             std::cout << "[AR-24] AR24-5 UBSE P1 (reader) recipe..." << std::endl;
             ar24_5_p1_reader();
+            // If ar24_5_p1_reader() returns normally (not via _exit), it either
+            // skipped (fabric NC, not a failure) or succeeded. A timeout calls
+            // _exit(1) internally so this line is never reached on failure.
             std::cout << "\n=== AR-24 coherence P1 passed ===" << std::endl;
             return 0;
         }

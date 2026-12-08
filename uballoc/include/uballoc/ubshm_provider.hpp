@@ -285,7 +285,25 @@ struct UBShmProvider {
 
         ret = ubs_mem_shm_create(name.c_str(), size, usr_info, flag, &region, &provider);
         if (ret == static_cast<int>(UBS_ENGINE_ERR_EXISTED)) {
-            // Stale shm from a previous crashed run. Try to clean up.
+            // EXISTED means this node already has a borrow relationship for
+            // this shm name. This can be: (a) a stale shm from a crashed
+            // previous process, or (b) a LIVE shm created by a peer process
+            // on another node that is still running.
+            //
+            // Do NOT blindly detach+delete — that destroys a live peer's shm
+            // (P1-2: cross-node create race). Instead, try to ATTACH first.
+            // If attach succeeds, use the existing shm (the peer's bootstrap
+            // / metadata / data is there). If attach also fails (truly
+            // stale with no valid backing), then detach+delete+retry.
+            auto attach_res = shm_attach_inner(name, false, cc);
+            if (is_ok(attach_res)) {
+                LOG_INFO("shm_try_create_on: EXISTED for " << name
+                         << " — attached to existing shm (live peer detected)");
+                return unwrap(attach_res);
+            }
+            // Attach failed — the shm is truly stale. Clean up and retry.
+            LOG_INFO("shm_try_create_on: EXISTED for " << name
+                     << " — attach failed, treating as stale, deleting and retrying");
             ubs_mem_shm_detach(name.c_str());
             int del_ret = ubs_mem_shm_delete(name.c_str());
             if (del_ret == 0) {

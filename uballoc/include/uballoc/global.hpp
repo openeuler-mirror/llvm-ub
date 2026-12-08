@@ -307,10 +307,23 @@ public:
             if (coh_env && *coh_env) {
                 std::string coh(coh_env);
                 if (coh == "cc") {
-                    config.cc_default_ = true;
-                    LOG_INFO("UBALLOC_COHERENCE=cc (override) — new segments "
-                             "(metadata + data + registry) will be created cacheable (CC). "
-                             "Read-mostly contract applies..");
+                    // Force CC, but if the fabric doesn't support Share(CC)+,
+                    // the daemon will reject every CC create and degrade to NC.
+                    // Probe ub_feature upfront: if unsupported, skip the
+                    // per-segment create+degrade overhead by setting NC now.
+                    bool supported = BackendT::ShmProvider::share_cacheable_supported();
+                    if (!supported) {
+                        config.cc_default_ = false;
+                        LOG_WARN("UBALLOC_COHERENCE=cc (override) but ub_feature "
+                                 "shows Share(CC)- — overriding to NC. CC segments "
+                                 "cannot be created on this fabric; setting NC "
+                                 "avoids per-segment create+degrade overhead.");
+                    } else {
+                        config.cc_default_ = true;
+                        LOG_INFO("UBALLOC_COHERENCE=cc (override) — new segments "
+                                 "(metadata + data + registry) will be created cacheable (CC). "
+                                 "Read-mostly contract applies..");
+                    }
                 } else if (coh == "nc" || coh == "NC") {
                     config.cc_default_ = false;
                     LOG_INFO("UBALLOC_COHERENCE=nc (override) — new segments "
@@ -429,11 +442,11 @@ public:
             flush(layout, Invalidate::No);
             fence();
 #ifdef __aarch64__
-            // CC mode: always do explicit dc cvac + dsb sy on SharedLayout
-            // regardless of UBALLOC_RECOVER_FLUSH. Without this, cross-node
+            // CC mode: do explicit dc cvac + dsb sy on SharedLayout
+            // gated by cc_mode_enabled(). Without this, cross-node
             // readers (uffd handler, wire_up_process) read stale SharedLayout
             // fields (seg_dir offsets = 0 → seg_dir_offset_zero crash).
-            {
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
                 size_t layout_size = offsetof(SharedLayout, crc32) + sizeof(uint32_t);
                 char* p = reinterpret_cast<char*>(layout);
                 for (size_t off = 0; off < layout_size; off += 64) {
