@@ -336,6 +336,32 @@ struct HeapOwned {
 };
 
 template<typename B>
+SlabLocal<B>* cache_slab_header(const Data<B>& data, const void* ptr, int pid, Slab<B>& slabs,
+                                const uint64_t* magic, uint32_t* block) {
+    uint64_t off = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(data.region_start());
+    uint64_t va = data.segment_va_size();
+    if (va == 0 || (va & (va - 1)) != 0 ||
+        off >= static_cast<uint64_t>(MAX_SEGMENTS) * va) {
+        return nullptr;
+    }
+    unsigned shift = static_cast<unsigned>(__builtin_ctzll(va));
+    uint64_t seg = off >> shift;
+    uint64_t within = off & (va - 1);
+    if (within < data.data_offset()) return nullptr;
+    uint64_t slab_local = (within - data.data_offset()) / B::SLAB_SIZE;
+    if (slab_local >= data.slabs_per_segment()) return nullptr;
+    auto& slice = slabs.local_slices[pid][seg];
+    if (slice.base_ == nullptr) return nullptr;
+    SlabLocal<B>* hdr = &slice[SlabIndex<B>(static_cast<uint32_t>(slab_local))];
+    uint8_t ci = hdr->class_.load(std::memory_order_relaxed);
+    if (ci >= B::COUNT) return nullptr;
+    uint64_t in_slab = (within - data.data_offset()) & (B::SLAB_SIZE - 1);
+    *block = static_cast<uint32_t>(static_cast<uint64_t>(
+        (static_cast<__uint128_t>(in_slab) * magic[ci]) >> 52));
+    return hdr;
+}
+
+template<typename B>
 struct Heap {
     HeapShared<B>* shared;
     HeapOwned<B>* owned;
@@ -348,13 +374,19 @@ struct Heap {
     // which feeds the HelpArray (observer recording) and bumps version.
     DistributedHelpArray* help_;
 
+    void cache_init_magic() {
+        for (size_t i = 0; i < B::COUNT; ++i) {
+            cache_magic[i] = (1ULL << 52) / B::from_index(i)->size() + 1;
+        }
+    }
+
     Heap() : shared(nullptr), owned(nullptr), slabs(nullptr), data(nullptr),
              stat_recorder(std::make_unique<stat::thread::Recorder<B>>()),
-             help_(nullptr) {}
+             help_(nullptr) { cache_init_magic(); }
     Heap(HeapShared<B>* sh, HeapOwned<B>* ow, Slab<B>* sl, Data<B>* dt)
         : shared(sh), owned(ow), slabs(sl), data(dt),
           stat_recorder(std::make_unique<stat::thread::Recorder<B>>()),
-          help_(nullptr) {}
+          help_(nullptr) { cache_init_magic(); }
     Heap(Heap&& other) noexcept
         : shared(other.shared), owned(other.owned), slabs(other.slabs),
           data(other.data), stat_recorder(std::move(other.stat_recorder)),
@@ -718,6 +750,148 @@ struct Heap {
         LOG_INFO("Transfer: attach " << idx.get() << " (" << class_.size() << ")");
 
         owned->sized[class_].push(*slabs, idx);
+    }
+
+    static constexpr uint32_t CACHE_CAP = 64;
+
+    struct Cache {
+        void* freelist[CACHE_CAP];
+        uint64_t bits;
+        char* row_base;
+        SlabLocal<B>* hdr;
+        uint32_t idx;
+        uint32_t nfree;
+        uint64_t stride;
+        char* slab_start;
+        uint64_t slab_span;
+        Cache() : bits(0), row_base(nullptr), hdr(nullptr), idx(0), nfree(0), stride(0),
+                  slab_start(nullptr), slab_span(0) {}
+    };
+    std::array<Cache, B::COUNT> cache;
+    uint32_t cache_last = 0;
+    std::array<uint64_t, B::COUNT> cache_magic;
+
+    // Return cached blocks to their slabs: own slabs get the bit set
+    // directly, anything else goes through the regular free path.
+    __attribute__((noinline)) void cache_flush(ThreadId id, Cache& c, int pid) {
+        uint32_t n = c.nfree;
+        c.nfree = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            void* ptr = c.freelist[i];
+            uint32_t block = 0;
+            SlabLocal<B>* hdr = cache_slab_header(*data, ptr, pid, *slabs, cache_magic.data(), &block);
+            if (hdr) {
+                uint8_t ci = hdr->class_.load(std::memory_order_relaxed);
+                size_t count = hdr->free.count;
+                if (hdr->owner.load(std::memory_order_relaxed) == id.internal() &&
+                    hdr->detached.load(std::memory_order_acquire) == 0 &&
+                    count != 0 && count + 1 < B::from_index(ci)->count()) {
+                    Bit bit = Bit::from_loose(static_cast<uint16_t>(block));
+                    hdr->free.dense[bit.row] |= 1ULL << bit.col;
+                    hdr->free.sparse |= 1ULL << bit.row;
+                    hdr->free.count = count + 1;
+                    continue;
+                }
+            }
+            free_offset(id, data->unchecked_pointer_to_offset(ptr));
+        }
+    }
+
+    __attribute__((noinline)) void* cache_refill(ThreadId id, B class_, Cache& c) {
+        auto idx = owned->sized[class_].peek();
+        if (!idx) return nullptr;
+        SlabLocal<B>& local = slabs->local(*idx);
+        if (local.detached.load(std::memory_order_acquire) != 0) return nullptr;
+
+        uint64_t sparse = local.free.sparse;
+        if (sparse == 0) return nullptr;
+        unsigned row = static_cast<unsigned>(__builtin_ctzll(sparse));
+        uint64_t bits = local.free.dense[row];
+        size_t before = local.free.count;
+        size_t k = static_cast<size_t>(__builtin_popcountll(bits));
+
+        local.free.dense[row] = 0;
+        local.free.sparse = sparse & ~(1ULL << row);
+        local.free.count = before - k;
+
+        if (before == class_.count()) {
+            SegmentHeader* hdr = slab_segment_header(*slabs, *idx);
+            if (hdr) {
+                uint32_t prev = hdr->live_slab_count.fetch_add(1, std::memory_order_acq_rel);
+                if (prev == 0) {
+                    hdr->free_since_ns.store(0, std::memory_order_release);
+                }
+            }
+        }
+        if (before - k == 0) {
+            owned->sized[class_].pop(*slabs);
+            detach(id, class_, *idx);
+        }
+
+        auto off = data->from_block(class_, *idx,
+                                    Bit::from_loose(static_cast<uint16_t>(row * 64)));
+        if (!off) return nullptr;
+        c.bits = bits & (bits - 1);
+        c.row_base = data->template offset_to_pointer<char>(*off);
+        c.hdr = &local;
+        c.idx = idx->get();
+        c.stride = class_.size();
+        c.slab_start = data->template offset_to_pointer<char>(
+            *data->from_block(class_, *idx, Bit::from_loose(0)));
+        c.slab_span = class_.count() * c.stride;
+        cache_last = class_.index();
+        unsigned first = static_cast<unsigned>(__builtin_ctzll(bits));
+        return c.row_base + first * c.stride;
+    }
+
+    __attribute__((always_inline)) void* cache_malloc(ThreadId id, B class_) {
+        Cache& c = cache[class_.index()];
+        if (c.nfree) return c.freelist[--c.nfree];
+        if (c.bits) {
+            unsigned i = static_cast<unsigned>(__builtin_ctzll(c.bits));
+            c.bits &= c.bits - 1;
+            return c.row_base + i * c.stride;
+        }
+        return cache_refill(id, class_, c);
+    }
+
+    // Blocks of this thread's current slab: array push. Blocks of another
+    // slab this thread owns: returned to that slab directly. Blocks of
+    // another thread's slab in this process: kept in this thread's array
+    // (the freeing thread reuses them), returned to the owner in batches.
+    __attribute__((always_inline)) bool cache_free(ThreadId id, void* ptr, int pid) {
+        Cache& last = cache[cache_last];
+        uint64_t d = reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(last.slab_start);
+        if (d < last.slab_span &&
+            last.hdr->class_.load(std::memory_order_relaxed) == cache_last) {
+            if (last.nfree == CACHE_CAP) cache_flush(id, last, pid);
+            last.freelist[last.nfree++] = ptr;
+            return true;
+        }
+        uint32_t block = 0;
+        SlabLocal<B>* hdr = cache_slab_header(*data, ptr, pid, *slabs, cache_magic.data(), &block);
+        if (!hdr) return false;
+        uint8_t ci = hdr->class_.load(std::memory_order_relaxed);
+        Cache& c = cache[ci];
+        if (c.hdr == hdr) {
+            if (c.nfree == CACHE_CAP) cache_flush(id, c, pid);
+            c.freelist[c.nfree++] = ptr;
+            cache_last = ci;
+            return true;
+        }
+        size_t count = hdr->free.count;
+        if (hdr->owner.load(std::memory_order_relaxed) == id.internal()) {
+            if (hdr->detached.load(std::memory_order_acquire) != 0) return false;
+            if (count == 0 || count + 1 >= B::from_index(ci)->count()) return false;
+            Bit bit = Bit::from_loose(static_cast<uint16_t>(block));
+            hdr->free.dense[bit.row] |= 1ULL << bit.col;
+            hdr->free.sparse |= 1ULL << bit.row;
+            hdr->free.count = count + 1;
+            return true;
+        }
+        if (c.nfree == CACHE_CAP) cache_flush(id, c, pid);
+        c.freelist[c.nfree++] = ptr;
+        return true;
     }
 
     void free_offset(ThreadId id, Offset<B> offset) {

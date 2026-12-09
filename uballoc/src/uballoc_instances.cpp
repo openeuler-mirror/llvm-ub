@@ -29,3 +29,18 @@ template class GlobalAllocator<DistributedShmBackend<>>;
 #endif
 
 } // namespace uballoc
+
+// malloc/free live in this translation unit (next to the template
+// instantiation and the thread_local definitions) so their fast paths can
+// be inlined into the C entry points.
+extern "C" {
+
+void *uballoc_malloc(size_t size) {
+    return uballoc::get_global_allocator().malloc(size);
+}
+
+void uballoc_free(void *pointer) {
+    uballoc::get_global_allocator().free(pointer);
+}
+
+}

@@ -133,6 +133,28 @@ struct Allocator {
         }
     }
 
+    static int fast_small_index(size_t size) {
+        static constexpr auto table = [] {
+            std::array<uint8_t, Small::MAX_SIZE_VAL / 8 + 1> t{};
+            for (size_t s = 1; s <= Small::MAX_SIZE_VAL; ++s) {
+                t[(s - 1) >> 3] = static_cast<uint8_t>(Small::new_from_size(s)->index());
+            }
+            return t;
+        }();
+        if (size == 0 || size > Small::MAX_SIZE_VAL) return -1;
+        return table[(size - 1) >> 3];
+    }
+
+    __attribute__((always_inline)) void* allocate_fast(size_t size) {
+        int ci = fast_small_index(size);
+        if (ci < 0) return nullptr;
+        return small.cache_malloc(thread_id, Small::from_index(static_cast<size_t>(ci)).value());
+    }
+
+    __attribute__((always_inline)) bool free_fast(void* ptr) {
+        return small.cache_free(thread_id, ptr, rank);
+    }
+
     void* allocate(size_t size) {
         auto class_ = Small::new_from_size(size);
         if (!class_) {

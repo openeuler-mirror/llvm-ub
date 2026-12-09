@@ -14,10 +14,6 @@ void uballoc_init_thread(uint16_t thread_id) {
     uballoc::get_global_allocator().init_thread(thread_id);
 }
 
-void *uballoc_malloc(size_t size) {
-    return uballoc::get_global_allocator().malloc(size);
-}
-
 void *uballoc_malloc_on(size_t size, uint32_t node_index,
                         uballoc_node_fallback_t fallback) {
     return uballoc::get_global_allocator().malloc_on(
@@ -30,10 +26,6 @@ uint32_t uballoc_node_index_local(void) {
 
 uint32_t uballoc_node_index_of(const void *pointer) {
     return uballoc::get_global_allocator().node_index_of(pointer);
-}
-
-void uballoc_free(void *pointer) {
-    uballoc::get_global_allocator().free(pointer);
 }
 
 bool uballoc_unpublish_by_type(uint32_t type_id) {

@@ -1955,7 +1955,14 @@ public:
         return *tl_allocator_ptr_;
     }
 
-    void* malloc(size_t size) {
+    __attribute__((always_inline)) void* malloc(size_t size) {
+        if (initialized_ && !forked_since_init()) {
+            Allocator<void, void>* a = tl_allocator_ptr_;
+            if (a) {
+                void* p = a->allocate_fast(size);
+                if (p) return p;
+            }
+        }
         return current_allocator().allocate(size);
     }
 
@@ -2029,8 +2036,12 @@ public:
         return ptr;
     }
 
-    void free(void* ptr) {
+    __attribute__((always_inline)) void free(void* ptr) {
         if (!ptr) return;
+        if (initialized_ && !forked_since_init()) {
+            Allocator<void, void>* a = tl_allocator_ptr_;
+            if (a && a->free_fast(ptr)) return;
+        }
         current_allocator().free(ptr);
     }
 
@@ -2640,15 +2651,15 @@ std::atomic<uint16_t> GlobalAllocator<BackendT>::g_next_thread_id_{0};
 // of GlobalAllocator (including TLS vars in the executable's TLS block),
 // making LE access correct.
 template<typename BackendT>
-__attribute__((tls_model("global-dynamic")))
+__attribute__((tls_model("initial-exec")))
 thread_local uint16_t GlobalAllocator<BackendT>::tl_thread_id_ = 0;
 
 template<typename BackendT>
-__attribute__((tls_model("global-dynamic")))
+__attribute__((tls_model("initial-exec")))
 thread_local Allocator<void, void>* GlobalAllocator<BackendT>::tl_allocator_ptr_ = nullptr;
 
 template<typename BackendT>
-__attribute__((tls_model("global-dynamic")))
+__attribute__((tls_model("initial-exec")))
 thread_local bool GlobalAllocator<BackendT>::tl_thread_initialized_ = false;
 
 template<typename BackendT = DistributedShmBackend<>>

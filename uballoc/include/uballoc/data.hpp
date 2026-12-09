@@ -207,6 +207,15 @@ struct Data {
         return Bit::from_loose(static_cast<uint16_t>(block));
     }
     
+    const void* region_start() const { return region_start_; }
+    size_t segment_va_size() const { return segment_va_size_; }
+    size_t data_offset() const { return data_offset_; }
+    size_t slabs_per_segment() const { return slabs_per_segment_; }
+
+    Offset<B> unchecked_pointer_to_offset(const void* ptr) const {
+        return Offset<B>(reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(base_));
+    }
+
     template<typename T>
     T* offset_to_pointer(Offset<B> offset) {
         return reinterpret_cast<T*>(reinterpret_cast<char*>(base_) + offset.get());
