@@ -161,6 +161,7 @@ public:
     }
     static void on_fork_child() {
         forked_.store(true, std::memory_order_relaxed);
+        tl_allocator_ptr_ = nullptr;
     }
     bool forked_since_init() {
         if (fork_check_getpid()) return ::getpid() != init_pid_;
@@ -1956,12 +1957,10 @@ public:
     }
 
     __attribute__((always_inline)) void* malloc(size_t size) {
-        if (initialized_ && !forked_since_init()) {
-            Allocator<void, void>* a = tl_allocator_ptr_;
-            if (a) {
-                void* p = a->allocate_fast(size);
-                if (p) return p;
-            }
+        Allocator<void, void>* a = tl_allocator_ptr_;
+        if (a) {
+            void* p = a->allocate_fast(size);
+            if (p) return p;
         }
         return current_allocator().allocate(size);
     }
@@ -2038,10 +2037,8 @@ public:
 
     __attribute__((always_inline)) void free(void* ptr) {
         if (!ptr) return;
-        if (initialized_ && !forked_since_init()) {
-            Allocator<void, void>* a = tl_allocator_ptr_;
-            if (a && a->free_fast(ptr)) return;
-        }
+        Allocator<void, void>* a = tl_allocator_ptr_;
+        if (a && a->free_fast(ptr)) return;
         current_allocator().free(ptr);
     }
 

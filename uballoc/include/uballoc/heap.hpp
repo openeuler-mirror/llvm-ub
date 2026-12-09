@@ -752,7 +752,7 @@ struct Heap {
         owned->sized[class_].push(*slabs, idx);
     }
 
-    static constexpr uint32_t CACHE_CAP = 64;
+    static constexpr uint32_t CACHE_CAP = 56;
 
     struct Cache {
         void* freelist[CACHE_CAP];
@@ -771,6 +771,49 @@ struct Heap {
     uint32_t cache_last = 0;
     std::array<uint64_t, B::COUNT> cache_magic;
 
+    // Page -> slab map (direct mapped). Every small block of a page
+    // belongs to the same slab, so the size class of a pointer is found
+    // with one load.
+    struct PageEntry { uintptr_t page; uint64_t b0; SlabLocal<B>* hdr; uint32_t ci; };
+    std::array<PageEntry, 512> cache_pages;
+
+    __attribute__((always_inline)) SlabLocal<B>* cache_page_lookup(const void* ptr, uint32_t* ci,
+                                                                 uint64_t* b0) {
+        uintptr_t page = reinterpret_cast<uintptr_t>(ptr) >> 12;
+        const PageEntry& e = cache_pages[page & 511];
+        if (e.page != page || e.hdr->class_.load(std::memory_order_relaxed) != e.ci) {
+            return nullptr;
+        }
+        *ci = e.ci;
+        *b0 = e.b0;
+        return e.hdr;
+    }
+
+    void cache_page_fill(uint64_t b0, SlabLocal<B>* hdr, uint32_t ci) {
+        for (uint64_t pg = 0; pg < B::SLAB_SIZE / 4096; ++pg) {
+            cache_pages[((b0 >> 12) + pg) & 511] =
+                PageEntry{(b0 >> 12) + pg, b0, hdr, ci};
+        }
+    }
+
+    // Slab header, size class and block index of a pointer into this
+    // process's small data region; nullptr otherwise.
+    __attribute__((always_inline)) SlabLocal<B>* cache_locate(const void* ptr, int pid,
+                                                             uint32_t* ci, uint32_t* block) {
+        uint64_t b0 = 0;
+        SlabLocal<B>* hdr = cache_page_lookup(ptr, ci, &b0);
+        if (!hdr) {
+            hdr = cache_slab_header(*data, ptr, pid, *slabs, cache_magic.data(), block);
+            if (!hdr) return nullptr;
+            *ci = hdr->class_.load(std::memory_order_relaxed);
+            cache_page_fill(reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(4095), hdr, *ci);
+            return hdr;
+        }
+        *block = static_cast<uint32_t>(static_cast<uint64_t>(
+            (static_cast<__uint128_t>(reinterpret_cast<uintptr_t>(ptr) - b0) * cache_magic[*ci]) >> 52));
+        return hdr;
+    }
+
     // Return cached blocks to their slabs: own slabs get the bit set
     // directly, anything else goes through the regular free path.
     __attribute__((noinline)) void cache_flush(ThreadId id, Cache& c, int pid) {
@@ -778,10 +821,10 @@ struct Heap {
         c.nfree = 0;
         for (uint32_t i = 0; i < n; ++i) {
             void* ptr = c.freelist[i];
-            uint32_t block = 0;
-            SlabLocal<B>* hdr = cache_slab_header(*data, ptr, pid, *slabs, cache_magic.data(), &block);
+            uint32_t block = 0, ci32 = 0;
+            SlabLocal<B>* hdr = cache_locate(ptr, pid, &ci32, &block);
             if (hdr) {
-                uint8_t ci = hdr->class_.load(std::memory_order_relaxed);
+                uint8_t ci = static_cast<uint8_t>(ci32);
                 size_t count = hdr->free.count;
                 if (hdr->owner.load(std::memory_order_relaxed) == id.internal() &&
                     hdr->detached.load(std::memory_order_acquire) == 0 &&
@@ -840,6 +883,7 @@ struct Heap {
             *data->from_block(class_, *idx, Bit::from_loose(0)));
         c.slab_span = class_.count() * c.stride;
         cache_last = class_.index();
+        cache_page_fill(reinterpret_cast<uintptr_t>(c.slab_start), &local, class_.index());
         unsigned first = static_cast<unsigned>(__builtin_ctzll(bits));
         return c.row_base + first * c.stride;
     }
@@ -868,10 +912,10 @@ struct Heap {
             last.freelist[last.nfree++] = ptr;
             return true;
         }
-        uint32_t block = 0;
-        SlabLocal<B>* hdr = cache_slab_header(*data, ptr, pid, *slabs, cache_magic.data(), &block);
+        uint32_t block = 0, ci32 = 0;
+        SlabLocal<B>* hdr = cache_locate(ptr, pid, &ci32, &block);
         if (!hdr) return false;
-        uint8_t ci = hdr->class_.load(std::memory_order_relaxed);
+        uint8_t ci = static_cast<uint8_t>(ci32);
         Cache& c = cache[ci];
         if (c.hdr == hdr) {
             if (c.nfree == CACHE_CAP) cache_flush(id, c, pid);
