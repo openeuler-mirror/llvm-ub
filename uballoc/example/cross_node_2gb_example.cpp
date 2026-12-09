@@ -35,12 +35,18 @@ static void write_pattern(void* p, size_t size) {
     auto* bytes = static_cast<uint8_t*>(p);
     for (size_t off = 0; off < size; off += SAMPLE_STRIDE) {
         bytes[off] = static_cast<uint8_t>((off / SAMPLE_STRIDE) & 0xFF);
+        if (!uballoc::cache_writeback(bytes + off, 64)) {
+            std::cerr << "write_pattern: cache_writeback rejected at off=" << off << std::endl;
+        }
     }
 }
 
 static bool verify_pattern(void* p, size_t size) {
     auto* bytes = static_cast<uint8_t*>(p);
     for (size_t off = 0; off < size; off += SAMPLE_STRIDE) {
+        if (!uballoc::cache_invalidate(bytes + off, 64)) {
+            std::cerr << "verify_pattern: cache_invalidate rejected at off=" << off << std::endl;
+        }
         uint8_t expected = static_cast<uint8_t>((off / SAMPLE_STRIDE) & 0xFF);
         if (bytes[off] != expected) return false;
     }

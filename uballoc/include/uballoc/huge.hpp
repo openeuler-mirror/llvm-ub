@@ -243,6 +243,9 @@ struct Huge {
             if (!backing_fn) return nullptr;  // cannot verify — do not claim
         }
 
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(hint, SIZE_CACHE_LINE);
+        }
         size_t start_hint = hint->load(std::memory_order_acquire);
         if (start_hint >= active) start_hint = 0;
 
@@ -254,6 +257,9 @@ struct Huge {
                 bool all_free = true;
                 size_t next_i = i;
                 for (size_t j = i; j < i + slot_count; ++j) {
+                if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                    cache_invalidate_inner(&slots[j], sizeof(*&slots[j]));
+                }
                     uint64_t val = slots[j].load(std::memory_order_acquire);
                     if (val != 0) {
                         all_free = false;
@@ -298,24 +304,33 @@ struct Huge {
                 uint64_t expected = 0;
                 if (slots[i].compare_exchange_strong(expected, desired,
                         std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                            cache_writeback_inner(&slots[i], sizeof(*&slots[i]));
+                        }
                     for (size_t j = i + 1; j < i + slot_count; ++j) {
                         slots[j].store(desired, std::memory_order_release);
+                        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                            cache_writeback_inner(&slots[j], sizeof(*&slots[j]));
+                        }
                     }
                     std::atomic_thread_fence(std::memory_order_release);
                     hint->store(i + slot_count, std::memory_order_release);
+                    if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                        cache_writeback_inner(hint, SIZE_CACHE_LINE);
+                    }
 
-                    out.index = allocator.next_index++;
-                    out.offset_raw = i * HugeSize::SLAB_SIZE;
-                    out.size_val = size;
-                    out.state.store(HugeStateEnum::LIVE, std::memory_order_relaxed);
-                    return base + out.offset_raw;
-                }
+                   out.index = allocator.next_index++;
+                   out.offset_raw = i * HugeSize::SLAB_SIZE;
+                   out.size_val = size;
+                   out.state.store(HugeStateEnum::LIVE, std::memory_order_relaxed);
+                   return base + out.offset_raw;
+               }
 
-                i += 1;
-            }
-        }
+               i += 1;
+           }
+       }
 
-        return nullptr;
+       return nullptr;
     }
 
     // Node-targeted allocation (malloc_on v1.1,
@@ -418,6 +433,9 @@ struct Huge {
         std::atomic<uint64_t>* slots = get_slots(sh);
         size_t slot_index = offset / HugeSize::SLAB_SIZE;
 
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&slots[slot_index], sizeof(*&slots[slot_index]));
+        }
         uint64_t val = slots[slot_index].load(std::memory_order_acquire);
         if (val == 0) {
             LOG_WARN("free_offset: slot " << slot_index << " of pid "
@@ -433,6 +451,9 @@ struct Huge {
 
         size_t start = slot_index;
         for (size_t back = 0; back + 1 < slot_count && start > 0; ++back) {
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&slots[start - 1], sizeof(*&slots[start - 1]));
+        }
             uint64_t prev = slots[start - 1].load(std::memory_order_acquire);
             if (prev != val) break;
             --start;
@@ -447,9 +468,17 @@ struct Huge {
                          << " (already freed or reused)");
                 break;
             }
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_writeback_inner(&slots[j], sizeof(*&slots[j]));
+            }
         }
 
         std::atomic_thread_fence(std::memory_order_release);
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            asm volatile("dsb sy" ::: "memory");
+        }
+#endif
     }
 
     std::optional<HugeCheckedResult> checked_pointer_to_offset(void* ptr) {
@@ -475,12 +504,18 @@ struct Huge {
             if (!sh) continue;
 
             std::atomic<uint64_t>* slots = get_slots(sh);
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_invalidate_inner(&slots[slot_index], sizeof(*&slots[slot_index]));
+            }
             uint64_t val = slots[slot_index].load(std::memory_order_acquire);
             if (val == 0) return std::nullopt;
 
             size_t sc = get_slot_count(val);
             size_t start = slot_index;
             for (size_t back = 0; back + 1 < sc && start > 0; ++back) {
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_invalidate_inner(&slots[start - 1], sizeof(*&slots[start - 1]));
+            }
                 uint64_t prev = slots[start - 1].load(std::memory_order_acquire);
                 if (prev != val) break;
                 --start;
@@ -500,6 +535,13 @@ struct Huge {
                 uint64_t offset = p - lo;
                 size_t slot_index = offset / HugeSize::SLAB_SIZE;
                 uint64_t val = shared ? get_slots(shared)[slot_index].load(std::memory_order_acquire) : 0;
+#ifdef __aarch64__
+                if (shared && cc_mode_enabled().load(std::memory_order_relaxed)) {
+                    asm volatile("dc civac, %0" : : "r"(&get_slots(shared)[slot_index]) : "memory");
+                    val = get_slots(shared)[slot_index].load(std::memory_order_acquire);
+                }
+            asm volatile("dsb sy" ::: "memory");
+#endif
                 if (val == 0) return std::nullopt;
                 return HugeCheckedResult{rank, offset};
             }
@@ -521,6 +563,9 @@ struct Huge {
 
         std::atomic<uint64_t>* slots = get_slots(sh);
         size_t slot_index = offset / HugeSize::SLAB_SIZE;
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&slots[slot_index], sizeof(*&slots[slot_index]));
+        }
         uint64_t val = slots[slot_index].load(std::memory_order_acquire);
         if (val == 0) return SIZE_PAGE;
         size_t sc = get_slot_count(val);

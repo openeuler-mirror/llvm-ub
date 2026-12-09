@@ -22,6 +22,21 @@ option(UBALLOC_RECOVER_CAS "Enable detectable CAS for recovery" ON)
 option(UBALLOC_RECOVER_LOG "Enable state logging for recovery" ON)
 option(UBALLOC_LOG "Enable distributed path logging" ON)
 
+# AR-25 (b) safety guard: RECOVER_FLUSH=ON (implicit flush in the recovery
+# path) is incompatible with the UBSE backend — implicit flushing on NC
+# cross-node segments caused the node-killer corruption, and the explicit
+# uballoc_cache_writeback/invalidate API is now the only sanctioned path for
+# application-managed cache maintenance. Refuse to compile this combination
+# rather than silently producing unsafe binaries.
+if(UBALLOC_RECOVER_FLUSH AND UBALLOC_USE_UBSE)
+    message(FATAL_ERROR
+        "UBALLOC_RECOVER_FLUSH=ON is incompatible with UBALLOC_USE_UBSE=ON: "
+        "implicit recovery-path flush on UBSE NC segments is unsafe (the "
+        "node-killer lesson). Use the explicit uballoc_cache_writeback/"
+        "invalidate API (AR-25) for application-managed cache maintenance. "
+        "Set -DUBALLOC_RECOVER_FLUSH=OFF (default) or -DUBALLOC_USE_UBSE=OFF.")
+endif()
+
 add_library(uballoc SHARED
     src/uballoc.cpp
     src/uballoc_instances.cpp

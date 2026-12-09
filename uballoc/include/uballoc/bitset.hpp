@@ -12,6 +12,7 @@
 
 #include "packed.hpp"
 #include "cache.hpp"
+#include "log.hpp"
 
 namespace uballoc {
 
@@ -99,26 +100,45 @@ struct BitSet {
     void set(Bit bit) {
         size_t row = bit.row;
         size_t col = bit.col;
-        
-        assert((dense[row] & (1ULL << col)) == 0);
+
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&dense[row], sizeof(*&dense[row]));
+        }
+        if (dense[row] & (1ULL << col)) {
+            LOG_WARN("BitSet::set: bit already set (row=" << row
+                     << " col=" << col << ") — cross-process free race"
+                     << " (free_remote fill vs concurrent free_local set)");
+            return;
+        }
         dense[row] |= (1ULL << col);
-        flush(&dense[row], Invalidate::No);
-        
         count++;
         sparse |= (1ULL << row);
+        flush(&dense[row], Invalidate::No);
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_writeback_inner(&dense[row], sizeof(*&dense[row]));
+            cache_writeback_inner(&count, sizeof(*&count));
+            cache_writeback_inner(&sparse, sizeof(*&sparse));
+        }
     }
-    
+
     void unset(Bit bit) {
         size_t row = bit.row;
         size_t col = bit.col;
-        
+
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&dense[row], sizeof(*&dense[row]));
+        }
         assert((dense[row] & (1ULL << col)) != 0);
         dense[row] &= ~(1ULL << col);
-        flush(&dense[row], Invalidate::No);
-        
         count--;
         if (dense[row] == 0) {
             sparse &= ~(1ULL << row);
+        }
+        flush(&dense[row], Invalidate::No);
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_writeback_inner(&dense[row], sizeof(*&dense[row]));
+            cache_writeback_inner(&count, sizeof(*&count));
+            cache_writeback_inner(&sparse, sizeof(*&sparse));
         }
     }
     

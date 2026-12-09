@@ -321,6 +321,11 @@ struct PosixShmProvider {
     static constexpr size_t min_shm_size = 0;
     static constexpr size_t shm_size_granularity = SIZE_PAGE;
 
+    // CC (d): feature-bit probing. POSIX is single-node (no UBSE fabric),
+    // so Share(CC)+ is N/A — always false. CC is a no-op on POSIX anyway
+    // (equivalence), so the default cc_default_ stays false (NC).
+    static bool share_cacheable_supported() { return false; }
+
     static void provider_init() {}
 
     // Bootstrap shm name (POSIX convention: leading "/").
@@ -458,7 +463,7 @@ struct PosixShmProvider {
         return "/" + heap_id + "-registry";
     }
 
-    static Result<ShmHandle> shm_create(const std::string& name, size_t size) {
+    static Result<ShmHandle> shm_create(const std::string& name, size_t size, bool /*cc*/ = false) {
         LOG_INFO("shm_create: name=" << name << " size=" << size);
         int fd = ::shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0666);
         if (fd < 0) {
@@ -498,8 +503,13 @@ struct PosixShmProvider {
     // (only) node, encoded as provider_slot_id == 0. Any non-zero target is
     // an error the caller maps onto its fallback policy
     // (node_targeted_allocation.md §8).
+    // CC: POSIX equivalence — the cc flag is a no-op on the single-node
+    // POSIX provider (cacheability is a UBSE cross-node property). The
+    // parameter is accepted for API symmetry with UBShmProvider.
     static Result<ShmHandle> shm_try_create_on(const std::string& name, size_t size,
-                                               uint32_t provider_slot_id) {
+                                               uint32_t provider_slot_id, bool /*cc*/ = false,
+                                               bool* cc_effective = nullptr) {
+        if (cc_effective) *cc_effective = false;  // POSIX: always NC (no-op)
         if (provider_slot_id != 0) {
             LOG_WARN("shm_try_create_on: node-targeted create (slot=" << provider_slot_id
                      << ") not supported on the single-node POSIX provider");
@@ -508,7 +518,8 @@ struct PosixShmProvider {
         return shm_try_create(name, size);
     }
 
-    static Result<ShmHandle> shm_attach(const std::string& name) {
+    // CC: POSIX equivalence — cc is a no-op here.
+    static Result<ShmHandle> shm_attach(const std::string& name, bool /*cc*/ = false) {
         LOG_INFO("shm_attach: name=" << name);
         int fd = ::shm_open(name.c_str(), O_RDWR, 0);
         if (fd < 0) {

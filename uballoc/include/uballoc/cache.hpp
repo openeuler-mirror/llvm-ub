@@ -155,6 +155,59 @@ inline std::atomic<uint64_t>& stats_freed_from_app() {
 
 enum class Invalidate { No, Yes };
 
+// CC: global CC mode flag. Set by do_lazy_init from config.cc_default_.
+// Used by allocator-internal code (bitset, heap, slab) to conditionally
+// apply cache maintenance only in CC mode — zero overhead in NC mode.
+inline std::atomic<bool>& cc_mode_enabled() {
+    static std::atomic<bool> enabled{false};
+    return enabled;
+}
+
+// CC: cache maintenance primitives for the explicit public API
+// (uballoc_cache_writeback / uballoc_cache_invalidate). These are ALWAYS
+// compiled (not gated by UBALLOC_RECOVER_FLUSH) — the explicit API is the
+// only sanctioned path for application-managed cache maintenance on CC
+// segments, gated instead by a runtime coherence safety gate (NC segments
+// are rejected). RECOVER_FLUSH remains the gate for the recovery path's
+// implicit flush() calls (separate concern).
+inline void cache_writeback_inner(void* address, size_t size) {
+    if (!address || size == 0) return;
+    // Align start down to cache line boundary and extend end up, so that
+    // [address, address+size) is fully covered even when address is not
+    // 64B-aligned or size is not a multiple of 64.
+    uintptr_t start = reinterpret_cast<uintptr_t>(address);
+    uintptr_t end   = start + size;
+    start &= ~(static_cast<uintptr_t>(SIZE_CACHE_LINE) - 1);
+    end    = (end + SIZE_CACHE_LINE - 1) & ~(static_cast<uintptr_t>(SIZE_CACHE_LINE) - 1);
+    for (uintptr_t addr = start; addr < end; addr += SIZE_CACHE_LINE) {
+        void* line = reinterpret_cast<void*>(addr);
+#ifdef __aarch64__
+        asm volatile("dc cvac, %0" : : "r" (line) : "memory");
+#endif
+    }
+#ifdef __aarch64__
+    asm volatile("dsb sy" : : : "memory");
+#endif
+}
+
+inline void cache_invalidate_inner(void* address, size_t size) {
+    if (!address || size == 0) return;
+    // Align start down and end up — same rationale as cache_writeback_inner.
+    uintptr_t start = reinterpret_cast<uintptr_t>(address);
+    uintptr_t end   = start + size;
+    start &= ~(static_cast<uintptr_t>(SIZE_CACHE_LINE) - 1);
+    end    = (end + SIZE_CACHE_LINE - 1) & ~(static_cast<uintptr_t>(SIZE_CACHE_LINE) - 1);
+    for (uintptr_t addr = start; addr < end; addr += SIZE_CACHE_LINE) {
+        void* line = reinterpret_cast<void*>(addr);
+#ifdef __aarch64__
+        asm volatile("dc civac, %0" : : "r" (line) : "memory");
+#endif
+    }
+#ifdef __aarch64__
+    asm volatile("dsb sy" : : : "memory");
+#endif
+}
+
 inline void flush(void* address, size_t size, Invalidate invalidate) {
     (void)address; (void)size; (void)invalidate;
 #ifdef UBALLOC_RECOVER_FLUSH

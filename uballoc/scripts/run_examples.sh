@@ -265,13 +265,20 @@ run_two_proc_example() {
     echo "[$name] starting..."
     cleanup "$heap_id"
 
+    # Inherit UBALLOC_COHERENCE from the environment (if set) so CC
+    # mode (Sharing(Cacheable)+) is forwarded to both P0 and P1.
+    local coherence_env=""
+    [ -n "$UBALLOC_COHERENCE" ] && coherence_env="UBALLOC_COHERENCE=$UBALLOC_COHERENCE"
+
     # P0 in background; LD_LIBRARY_PATH for parity with P1.
     if [ "$VERBOSE" -eq 1 ]; then
         timeout 90 env UBALLOC_HEAP_ID="$heap_id" UBALLOC_LOG_LEVEL=error \
+            $coherence_env \
             LD_LIBRARY_PATH="$BUILD_DIR" \
             "$binary" 0 "${extra_args[@]}" 2>&1 &
     else
         timeout 90 env UBALLOC_HEAP_ID="$heap_id" UBALLOC_LOG_LEVEL=error \
+            $coherence_env \
             LD_LIBRARY_PATH="$BUILD_DIR" \
             "$binary" 0 "${extra_args[@]}" >/dev/null 2>&1 &
     fi
@@ -284,10 +291,10 @@ run_two_proc_example() {
     # local build dir, not portable to different REMOTE_BUILD_DIR paths).
     if [ "$VERBOSE" -eq 1 ]; then
         timeout 90 "${SSH_CMD[@]}" \
-            "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" 2>&1
+            "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error ${coherence_env:+$coherence_env }LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" 2>&1
     else
         timeout 90 "${SSH_CMD[@]}" \
-            "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" >/dev/null 2>&1
+            "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error ${coherence_env:+$coherence_env }LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" >/dev/null 2>&1
     fi
     p1_rc=$?
     wait $p0_pid 2>/dev/null

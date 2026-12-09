@@ -166,6 +166,10 @@ inline std::atomic<const char*> g_uffd_heap_id{nullptr};
 // the detach with 10700 (OBMM_OP_FAILED) due to an active mmap.
 inline std::atomic<void*> g_uffd_ctor_bs_mmap{nullptr};
 
+// CC: CC mode flag — set by try_enable_uffd_locked from config_.cc_default_.
+// Used by uffd handler to decide O_SYNC for metadata/data attaches.
+inline std::atomic<bool> g_uffd_cc_mode{false};
+
 // Guard to prevent the constructor(102) from running multiple times
 // across translation units (same pattern as g_early_va.attempted).
 inline bool g_uffd_ctor_attempted = false;
@@ -500,7 +504,11 @@ void uffd_handler_thread() {
             std::string name = ShmProviderT::shm_name(
                 std::string(heap_id), fi.k, 0 /*METADATA*/, 0);
 
-            auto attach_res = ShmProviderT::shm_attach(name);
+            // CC: metadata may be CC (Sharing(CC)+ requires CC for
+            // cross-node visibility). Read the CC mode flag set by
+            // try_enable_uffd_locked.
+            bool meta_cc = g_uffd_cc_mode.load(std::memory_order_acquire);
+            auto attach_res = ShmProviderT::shm_attach(name, meta_cc);
             if (is_err(attach_res)) {
                 LOG_WARN("uffd handler: shm_attach failed for metadata "
                           << name);
@@ -599,7 +607,11 @@ void uffd_handler_thread() {
             std::string name = ShmProviderT::shm_name(
                 std::string(heap_id), fi.k, 0 /*METADATA*/, 0);
 
-            auto attach_res = ShmProviderT::shm_attach(name);
+            // CC: metadata may be CC (Sharing(CC)+ requires CC for
+            // cross-node visibility). Read the CC mode flag set by
+            // try_enable_uffd_locked.
+            bool meta_cc = g_uffd_cc_mode.load(std::memory_order_acquire);
+            auto attach_res = ShmProviderT::shm_attach(name, meta_cc);
             if (is_err(attach_res)) {
                 LOG_WARN("uffd handler: shm_attach failed for metadata "
                           << name);
@@ -658,6 +670,11 @@ void uffd_handler_thread() {
         char* meta_base = reinterpret_cast<char*>(meta_va);
         SharedLayout* layout = reinterpret_cast<SharedLayout*>(meta_base);
 
+        if (g_uffd_cc_mode.load(std::memory_order_relaxed)) {
+            const size_t layout_bytes =
+                offsetof(SharedLayout, crc32) + sizeof(uint32_t);
+            cache_invalidate_inner(meta_base, layout_bytes);
+        }
         size_t seg_dir_offset;
         switch (fi.bracket) {
             case 0: seg_dir_offset = layout->seg_dir_small_offset; break;
@@ -674,6 +691,9 @@ void uffd_handler_thread() {
         SegmentDirectory* dir = reinterpret_cast<SegmentDirectory*>(
             meta_base + seg_dir_offset);
 
+        if (g_uffd_cc_mode.load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&dir->count, sizeof(*&dir->count));
+        }
         uint32_t dir_count = dir->count.load(std::memory_order_acquire);
         if (fi.s >= static_cast<int>(dir_count)) {
             // Segment doesn't exist yet.
@@ -681,6 +701,9 @@ void uffd_handler_thread() {
             continue;
         }
 
+        if (g_uffd_cc_mode.load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&dir->descs[fi.s], sizeof(SegmentDescriptor));
+        }
         uint32_t seg_ready = dir->descs[fi.s].ready.load(
             std::memory_order_acquire);
         if (seg_ready != 1) {
@@ -712,8 +735,11 @@ void uffd_handler_thread() {
         }
 
         // Attach the data segment.
+        // CC: match the lender's recorded coherence contract.
+        bool cc = (dir->descs[fi.s].coherence_flags ==
+                   uballoc::SegmentDescriptor::COHERENCE_CC);
         std::string data_name(seg_name);
-        auto data_res = ShmProviderT::shm_attach(data_name);
+        auto data_res = ShmProviderT::shm_attach(data_name, cc);
         if (is_err(data_res)) {
             LOG_WARN("uffd handler: shm_attach failed for data segment "
                       << data_name);

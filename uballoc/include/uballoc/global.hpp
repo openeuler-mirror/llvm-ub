@@ -207,6 +207,30 @@ public:
         backend_.va_reserved_ = reserved;
         backend_.heap_id_ = heap_id;
 
+        // CC: resolve cc_default_ and set cc_mode_enabled() BEFORE
+        // claim_rank/bootstrap_join — both paths have CC cache maintenance
+        // (dc cvac/dc civac) gated by cc_mode_enabled(). If the flag is set
+        // only after claim_rank (as it was before this fix), those maintenance
+        // ops are skipped, defeating the purpose of CC mode during bootstrap.
+        {
+            typename BackendT::Config early_config;
+            const char* coh_env = std::getenv("UBALLOC_COHERENCE");
+            if (coh_env && *coh_env) {
+                std::string coh(coh_env);
+                if (coh == "cc") {
+                    early_config.cc_default_ = true;
+                } else if (coh == "nc" || coh == "NC") {
+                    early_config.cc_default_ = false;
+                } else {
+                    early_config.cc_default_ = BackendT::ShmProvider::share_cacheable_supported();
+                }
+            } else {
+                early_config.cc_default_ = BackendT::ShmProvider::share_cacheable_supported();
+            }
+            cc_mode_enabled().store(early_config.cc_default_, std::memory_order_release);
+            g_uffd_cc_mode.store(early_config.cc_default_, std::memory_order_release);
+        }
+
         int rank = backend_.claim_rank();
         if (rank < 0) {
             LOG_WARN("init: all " << MAX_PROCESSES << " slots in use");
@@ -254,6 +278,79 @@ public:
             config.slab_count_large[k] = 0;
             config.huge_slots[k] = 0;
         }
+        // CC: heap-level coherence switch. The default is determined
+        // by feature-bit probing: on Sharing(CC)+ fabrics (ub_feature bit 3 set,
+        // see ShmProvider::share_cacheable_supported), CC is the correct default
+        // — NC (O_SYNC) opens are rejected by the device driver on Sharing(CC)+
+        // fabrics, so the application has no choice but CC. On Sharing(CC)−
+        // fabrics, NC is the default (only NC is usable; CC degrades to NC).
+        //
+        // UBALLOC_COHERENCE env is a MANDATORY OVERRIDE on top of the probed
+        // default:
+        //   UBALLOC_COHERENCE=cc  → force CC (skip probe; useful for testing)
+        //   UBALLOC_COHERENCE=nc  → force NC (override a Sharing(CC)+ probe)
+        //   unset                 → use the probed default
+        //
+        // Each rank resolves cc_default_ independently (env + ub_feature probe).
+        // There is no shared-memory broadcast — config is a per-rank local struct.
+        // Consistency across ranks relies on: (1) all nodes in a cluster have the
+        // same ub_feature (same fabric model), and (2) UBALLOC_COHERENCE env is
+        // set uniformly by the deployment (or unset everywhere, relying on the
+        // probe). Mismatched settings across ranks produce mixed CC/NC segments,
+        // which the device-driver open() layer rejects (EPERM/EINVAL on NC open
+        // of a CC segment, or vice versa) — a fail-loud guard rather than silent
+        // corruption. Metadata segments follow cc_default_ (see create_own_regions);
+        // on Sharing(CC)+ fabrics a NC (O_SYNC) open is rejected by the device
+        // driver, so metadata must be CC to allow cross-node attach.
+        {
+            const char* coh_env = std::getenv("UBALLOC_COHERENCE");
+            if (coh_env && *coh_env) {
+                std::string coh(coh_env);
+                if (coh == "cc") {
+                    // Force CC, but if the fabric doesn't support Share(CC)+,
+                    // the daemon will reject every CC create and degrade to NC.
+                    // Probe ub_feature upfront: if unsupported, skip the
+                    // per-segment create+degrade overhead by setting NC now.
+                    bool supported = BackendT::ShmProvider::share_cacheable_supported();
+                    if (!supported) {
+                        config.cc_default_ = false;
+                        LOG_WARN("UBALLOC_COHERENCE=cc (override) but ub_feature "
+                                 "shows Share(CC)- — overriding to NC. CC segments "
+                                 "cannot be created on this fabric; setting NC "
+                                 "avoids per-segment create+degrade overhead.");
+                    } else {
+                        config.cc_default_ = true;
+                        LOG_INFO("UBALLOC_COHERENCE=cc (override) — new segments "
+                                 "(metadata + data + registry) will be created cacheable (CC). "
+                                 "Read-mostly contract applies..");
+                    }
+                } else if (coh == "nc" || coh == "NC") {
+                    config.cc_default_ = false;
+                    LOG_INFO("UBALLOC_COHERENCE=nc (override) — new segments "
+                             "will be created NC. Note: on Sharing(CC)+ fabrics the NC "
+                             "(O_SYNC) open may be rejected by the device driver.");
+                } else {
+                    LOG_WARN("UBALLOC_COHERENCE='" << coh
+                             << "' unrecognized (expected 'cc' or 'nc'), "
+                             << "falling back to probed default");
+                    config.cc_default_ = BackendT::ShmProvider::share_cacheable_supported();
+                }
+            } else {
+                // No env override: probe ub_feature for the default.
+                bool probed = BackendT::ShmProvider::share_cacheable_supported();
+                config.cc_default_ = probed;
+                if (probed) {
+                    LOG_INFO("ub_feature Share(CC)+ detected — new segments "
+                             "(metadata + data + registry) will be created cacheable (CC). "
+                             "Read-mostly contract applies.. "
+                             "(Set UBALLOC_COHERENCE=nc to override.)");
+                } else {
+                    LOG_INFO("ub_feature Share(CC)- detected — new segments "
+                             "will be created NC (strongly consistent). "
+                             "(Set UBALLOC_COHERENCE=cc to override.)");
+                }
+            }
+        }
 
         typename BackendT::VALayout va_layout = BackendT::VALayout::compute(
             config, BackendT::ShmProvider::min_shm_size, va_base);
@@ -275,6 +372,10 @@ public:
         backend_.rank_ = rank;
         backend_.total_processes_ = static_cast<int>(MAX_PROCESSES);
         backend_.config_ = config;
+        // cc_mode_enabled() was already set before claim_rank — re-affirm in
+        // case config resolved a different value (e.g. env override changed).
+        cc_mode_enabled().store(config.cc_default_, std::memory_order_release);
+        g_uffd_cc_mode.store(config.cc_default_, std::memory_order_release);
         backend_.va_layout_ = va_layout;
 
         // Enable uffd BEFORE creating any device-backed mappings in the VA
@@ -286,6 +387,11 @@ public:
         // When the bootstrap doesn't exist yet (fresh HEAP_ID), the
         // constructor defers and try_enable_uffd_locked() must run here,
         // before any segments are created.
+        // CC: set CC mode for uffd handler (metadata attaches use CC
+        // when cc_default_ is true — Sharing(CC)+ requires CC for all
+        // shm including metadata, or cross-node reads get stale data).
+        extern std::atomic<bool> g_uffd_cc_mode;
+        g_uffd_cc_mode.store(config.cc_default_, std::memory_order_release);
         try_enable_uffd_locked();
 
         auto create_res = backend_.create_own_regions(
@@ -333,12 +439,22 @@ public:
             layout->crc32 = layout->compute_checksum();
 
             layout->ready_flag.store(1, std::memory_order_release);
-            // Flush the entire SharedLayout (not just magic) to ensure
-            // all offset fields + crc32 + ready_flag are visible to UBSE
-            // non-coherent device memory readers. flush() iterates in
-            // cache-line increments, covering the full struct.
             flush(layout, Invalidate::No);
             fence();
+#ifdef __aarch64__
+            // CC mode: do explicit dc cvac + dsb sy on SharedLayout
+            // gated by cc_mode_enabled(). Without this, cross-node
+            // readers (uffd handler, wire_up_process) read stale SharedLayout
+            // fields (seg_dir offsets = 0 → seg_dir_offset_zero crash).
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                size_t layout_size = offsetof(SharedLayout, crc32) + sizeof(uint32_t);
+                char* p = reinterpret_cast<char*>(layout);
+                for (size_t off = 0; off < layout_size; off += 64) {
+                    asm volatile("dc cvac, %0" : : "r"(p + off) : "memory");
+                }
+                asm volatile("dsb sy" ::: "memory");
+            }
+#endif
         }
 
         backend_.set_slot_ready(rank, own_sl.total_size);
@@ -354,7 +470,8 @@ public:
             auto res = backend_.attach_and_map_remote_region(
                 0, BackendT::METADATA, p0_sl.total_size,
                 reinterpret_cast<void*>(va_layout.metadata_va[0]), 0,
-                &backend_.metadata_handles_[0]);
+                &backend_.metadata_handles_[0],
+                backend_.config_.cc_default_);
             if (is_err(res)) {
                 LOG_WARN("init: failed to attach P0 metadata");
                 return;
@@ -1978,6 +2095,151 @@ public:
         return UINT32_MAX;  // foreign pointer (or un-mapped remote rank)
     }
 
+    // CC: locate the segment backing `ptr` and return its coherence_flags
+    // (COHERENCE_NC / COHERENCE_CC). Returns UINT32_MAX when the pointer is
+    // not a uballoc allocation, the owning rank's metadata is not mapped
+    // locally, or the descriptor is not ready/CRC-invalid. Mirrors
+    // node_index_of's Small/Large/Huge dispatch but returns coherence_flags
+    // (with CRC validation via segment_directory's ready+CRC check) instead
+    // of provider_node. This is the safety-gate primitive for the cache
+    // maintenance API: NC segments must be rejected (the node-killer lesson).
+    uint32_t segment_coherence_of(const void* ptr) {
+        if (!ptr || !initialized_) return UINT32_MAX;
+        auto& a = current_allocator();
+
+        auto so = a.small.checked_pointer_to_offset(const_cast<void*>(ptr));
+        if (so) {
+            if (!a.small.slabs) return UINT32_MAX;
+            SlabIndex<Small> idx = a.small.data->into_index(*so);
+            return slab_coherence_impl(*a.small.slabs, idx, 0);
+        }
+        auto lo = a.large.checked_pointer_to_offset(const_cast<void*>(ptr));
+        if (lo) {
+            if (!a.large.slabs) return UINT32_MAX;
+            SlabIndex<Large> idx = a.large.data->into_index(*lo);
+            return slab_coherence_impl(*a.large.slabs, idx, 1);
+        }
+        // Huge: use checked_pointer_to_offset which handles cross-rank pointers
+        // (iterates all ranks' huge region bases). The segment's coherence lives
+        // in the OWNING rank's segment directory (Huge slots are flat-indexed
+        // within the owning rank's window). The old code only checked OUR rank's
+        // window — cross-rank huge pointers (e.g. P1 calling cache_invalidate on
+        // P0's published huge data) returned UINT32_MAX, and the safety gate
+        // rejected the call even though the segment is CC.
+        auto ho = a.huge.checked_pointer_to_offset(const_cast<void*>(ptr));
+        if (ho) {
+            int owner = ho->owner_pid;
+            uint64_t offset = ho->offset;
+            size_t slot = static_cast<size_t>(offset / HugeSize::SLAB_SIZE);
+            size_t seg_idx = slot / HUGE_SLOTS_PER_SEGMENT;
+            if (seg_idx >= MAX_SEGMENTS) return UINT32_MAX;
+            SegmentDirectory* dir = backend_.segment_directory(owner, 2);
+            if (!dir) return UINT32_MAX;
+            if (seg_idx >= dir->count.load(std::memory_order_acquire)) return UINT32_MAX;
+            if (dir->descs[seg_idx].ready.load(std::memory_order_acquire) != 1u)
+                return UINT32_MAX;
+            if (dir->descs[seg_idx].crc32 != dir->descs[seg_idx].compute_checksum())
+                return UINT32_MAX;
+            return dir->descs[seg_idx].coherence_flags;
+        }
+        return UINT32_MAX;
+    }
+
+    template<typename B>
+    uint32_t slab_coherence_impl(Slab<B>& slabs, SlabIndex<B> idx, int bracket) {
+        int pid = slabs.find_process(idx.get());
+        if (pid < 0 || pid >= static_cast<int>(MAX_PROCESSES)) return UINT32_MAX;
+        size_t local_idx = idx.get() - slabs.cumulative[pid];
+        auto loc = slabs.find_segment(pid, local_idx);
+        if (loc.seg >= MAX_SEGMENTS) return UINT32_MAX;
+        SegmentDirectory* dir = backend_.segment_directory(pid, bracket);
+        if (!dir || static_cast<size_t>(loc.seg) >= MAX_SEGMENTS) return UINT32_MAX;
+        if (dir->descs[loc.seg].ready.load(std::memory_order_acquire) != 1u)
+            return UINT32_MAX;
+        // CRC guards coherence_flags (it is in the CRC span); a CRC mismatch
+        // means the descriptor is being written or corrupt — treat as unknown.
+        if (dir->descs[loc.seg].crc32 != dir->descs[loc.seg].compute_checksum())
+            return UINT32_MAX;
+        return dir->descs[loc.seg].coherence_flags;
+    }
+
+    // CC: application-managed cache maintenance — writer side.
+    // Cleans cache lines covering [ptr, ptr+len) to Point of Coherency
+    // (dc cvac + dsb sy) so a peer reader (after its own invalidate) observes
+    // the writes. PROTOCOL: call AFTER the release store (write data → store
+    // flag → cache_writeback), matching the library's internal order — so the
+    // freshly-stored flag is flushed to PoC along with the payload. Calling
+    // writeback before the store leaves the store dirty in cache, invisible
+    // to the peer. SAFETY GATE: the segment backing `ptr` MUST be CC —
+    // calling this on an NC segment is rejected (returns false) because NC
+    // segments are strongly consistent and explicit cache maintenance is
+    // unnecessary AND unsafe (the node-killer lesson: flushing NC lines can
+    // corrupt peer state). The explicit API is the only sanctioned path.
+    // Returns true on success, false if rejected (NC/foreign ptr/not init).
+    bool cache_writeback(void* ptr, size_t len) {
+        if (!ptr || len == 0) return false;
+        if (!initialized_) return false;
+        uint32_t coh = segment_coherence_of(ptr);
+        if (coh == UINT32_MAX) {
+            static thread_local uint64_t reject_count = 0;
+            if ((++reject_count & 0x3FF) == 1) {
+                LOG_WARN("cache_writeback: ptr=" << ptr
+                         << " not a known uballoc allocation (or metadata unavailable) — rejected"
+                         << " (suppressed " << (reject_count - 1) << " duplicate warnings)");
+            }
+            return false;
+        }
+        if (coh != SegmentDescriptor::COHERENCE_CC) {
+            static thread_local uint64_t reject_count = 0;
+            if ((++reject_count & 0x3FF) == 1) {
+                LOG_WARN("cache_writeback: ptr=" << ptr
+                         << " is on an NC segment (coherence_flags=" << coh
+                         << ") — rejected (NC is strongly consistent; explicit"
+                         << " maintenance is unsafe and unnecessary.)"
+                         << " (suppressed " << (reject_count - 1) << " duplicate warnings)");
+            }
+            return false;
+        }
+        cache_writeback_inner(ptr, len);
+        return true;
+    }
+
+    // CC: application-managed cache maintenance — reader side.
+    // Clean+invalidate cache lines covering [ptr, ptr+len) (dc civac + dsb sy)
+    // so the next read fetches fresh data from the Point of Coherency. The
+    // caller MUST NOT have written to [ptr, ptr+len) (or any byte sharing a
+    // 64B cache line with it) since the last cache_writeback — dc civac first
+    // cleans dirty lines to PoC, which would clobber a peer's published data
+    // with the caller's stale dirty copy ("lost update"). SAFETY GATE: same
+    // as cache_writeback — CC segments only, NC rejected.
+    bool cache_invalidate(void* ptr, size_t len) {
+        if (!ptr || len == 0) return false;
+        if (!initialized_) return false;
+        uint32_t coh = segment_coherence_of(ptr);
+        if (coh == UINT32_MAX) {
+            static thread_local uint64_t reject_count = 0;
+            if ((++reject_count & 0x3FF) == 1) {
+                LOG_WARN("cache_invalidate: ptr=" << ptr
+                         << " not a known uballoc allocation (or metadata unavailable) — rejected"
+                         << " (suppressed " << (reject_count - 1) << " duplicate warnings)");
+            }
+            return false;
+        }
+        if (coh != SegmentDescriptor::COHERENCE_CC) {
+            static thread_local uint64_t reject_count = 0;
+            if ((++reject_count & 0x3FF) == 1) {
+                LOG_WARN("cache_invalidate: ptr=" << ptr
+                         << " is on an NC segment (coherence_flags=" << coh
+                         << ") — rejected (NC is strongly consistent; explicit"
+                         << " maintenance is unsafe and unnecessary.)"
+                         << " (suppressed " << (reject_count - 1) << " duplicate warnings)");
+            }
+            return false;
+        }
+        cache_invalidate_inner(ptr, len);
+        return true;
+    }
+
     // Combined malloc+publish: allocates `size` bytes and publishes the pointer
     // under `type_id` in one call. On publish failure, the allocation is freed
     // and nullptr is returned.
@@ -2101,10 +2363,18 @@ public:
             }
             backend_.bootstrap_block_->registry_max_type_id.store(
                 cap, std::memory_order_release);
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_writeback_inner(&backend_.bootstrap_block_->registry_max_type_id,
+                                      sizeof(backend_.bootstrap_block_->registry_max_type_id));
+            }
         }
 
         uint64_t cap = 0;
         for (int i = 0; i < 30000; ++i) {
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_invalidate_inner(&backend_.bootstrap_block_->registry_max_type_id,
+                                       sizeof(backend_.bootstrap_block_->registry_max_type_id));
+            }
             cap = backend_.bootstrap_block_->registry_max_type_id.load(
                 std::memory_order_acquire);
             if (cap > 0) break;
@@ -2214,13 +2484,27 @@ public:
                 registry_chunks_[0].mapping);
             backend_.bootstrap_block_->registry_ready.store(
                 1, std::memory_order_release);
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_writeback_inner(&backend_.bootstrap_block_->registry_ready,
+                                      sizeof(backend_.bootstrap_block_->registry_ready));
+                cache_writeback_inner(&backend_.bootstrap_block_->registry_max_type_id,
+                                      sizeof(backend_.bootstrap_block_->registry_max_type_id));
+            }
             LOG_INFO("init_published_registry: P0 created, capacity=" << cap
                      << " chunks=" << registry_chunk_count_);
         } else {
             for (int i = 0; i < 30000; ++i) {
+                if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                    cache_invalidate_inner(&backend_.bootstrap_block_->registry_ready,
+                                           sizeof(backend_.bootstrap_block_->registry_ready));
+                }
                 if (backend_.bootstrap_block_->registry_ready.load(
                         std::memory_order_acquire) == 1) break;
                 ::usleep(1000);
+            }
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_invalidate_inner(&backend_.bootstrap_block_->registry_ready,
+                                       sizeof(backend_.bootstrap_block_->registry_ready));
             }
             if (backend_.bootstrap_block_->registry_ready.load(
                     std::memory_order_acquire) != 1) {
@@ -2336,6 +2620,15 @@ public:
         registry_entries_[type_id].size.store(size, std::memory_order_relaxed);
         registry_entries_[type_id].meta.store(
             claimed | PUBLISHED_ACTIVE_BIT, std::memory_order_release);
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            void* meta_addr = &registry_entries_[type_id].meta;
+            void* size_addr = &registry_entries_[type_id].size;
+            asm volatile("dc cvac, %0" : : "r"(meta_addr) : "memory");
+            asm volatile("dc cvac, %0" : : "r"(size_addr) : "memory");
+            asm volatile("dsb sy" ::: "memory");
+        }
+#endif
 
         return static_cast<int>(type_id);
     }
@@ -2437,6 +2730,14 @@ public:
         if (!initialized_ || !registry_entries_) return result;
         if (type_id >= registry_max_type_id_) return result;
 
+#ifdef __aarch64__
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            void* meta_addr = &registry_entries_[type_id].meta;
+            void* size_addr = &registry_entries_[type_id].size;
+            asm volatile("dc civac, %0" : : "r"(meta_addr) : "memory");
+            asm volatile("dc civac, %0" : : "r"(size_addr) : "memory");
+        }
+#endif
         uint64_t m = registry_entries_[type_id].meta.load(
             std::memory_order_acquire);
         if (!(m & PUBLISHED_ACTIVE_BIT)) {
@@ -2671,6 +2972,19 @@ inline uint32_t node_index_local() {
 
 inline uint32_t node_index_of(const void* ptr) {
     return get_global_allocator().node_index_of(ptr);
+}
+
+// CC: application-managed cache maintenance API. See GlobalAllocator
+// members for the full contract. Writer side cleans (dc cvac + dsb sy),
+// reader side clean+invalidates (dc civac + dsb sy). CC segments only — NC
+// segments are rejected (safety gate). Returns true on success, false if
+// rejected.
+inline bool cache_writeback(void* ptr, size_t len) {
+    return get_global_allocator().cache_writeback(ptr, len);
+}
+
+inline bool cache_invalidate(void* ptr, size_t len) {
+    return get_global_allocator().cache_invalidate(ptr, len);
 }
 
 inline void free(void* ptr) {

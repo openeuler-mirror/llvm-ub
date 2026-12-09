@@ -53,15 +53,30 @@ struct SegmentDescriptor {
     // see node_targeted_allocation.md §3). 0 on the single-node POSIX
     // provider. Immutable after creation, covered by the CRC span.
     uint32_t provider_node;
-    // CRC32 of name + total_size + slab_count + provider_node (immutable
-    // after creation; ready is the publish flag, excluded).
+    // CC: per-segment coherence contract. Bit COHERENCE_CC means the
+    // segment was created with UBS_MEM_FLAG_CACHEABLE and borrowers attach
+    // WITHOUT O_SYNC (cacheable cross-node mapping). 0 = NC (the historical
+    // strongly-consistent default; cross-node borrowers open with O_SYNC).
+    // The descriptor is the flag carrier (AR.md CC (c): "segments are the
+    // flag carrier, avoiding shared-layout upheaval"). Immutable after
+    // creation, covered by the CRC span — records the EFFECTIVE coherence
+    // (if a CC create was requested but the daemon rejected the flag and we
+    // degraded to NC, this is 0). POSIX provider always writes 0 (CC is a
+    // no-op there; equivalence per AR.md CC Code phase).
+    static constexpr uint32_t COHERENCE_NC = 0x0;
+    static constexpr uint32_t COHERENCE_CC = 0x1;
+    uint32_t coherence_flags;
+    // CRC32 of name + total_size + slab_count + provider_node +
+    // coherence_flags (immutable after creation; ready is the publish flag,
+    // excluded).
     uint32_t crc32;
     std::atomic<uint32_t> ready;
     // attach_count moved to BootstrapBlock.data_refcount (always accessible,
     // not dependent on lender's metadata being mapped). See get_refcount_ptr
     // in distributed_backend.hpp.
 
-    SegmentDescriptor() : total_size(0), slab_count(0), provider_node(0), crc32(0), ready(0) {
+    SegmentDescriptor() : total_size(0), slab_count(0), provider_node(0),
+                          coherence_flags(0), crc32(0), ready(0) {
         name[0] = '\0';
     }
 
@@ -82,6 +97,7 @@ struct SegmentDirectory {
             descs[i].total_size = 0;
             descs[i].slab_count = 0;
             descs[i].provider_node = 0;
+            descs[i].coherence_flags = 0;
             descs[i].crc32 = 0;
             descs[i].ready.store(0, std::memory_order_relaxed);
         }

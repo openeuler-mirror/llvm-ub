@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
     std::snprintf(block->message, sizeof(block->message),
                   "Hello from P%d", app_pid);
     block->ready.store(1, std::memory_order_release);
+    uballoc::cache_writeback(block, sizeof(DataBlock));
 
     std::cout << "  Allocated+published at " << block
               << " app_pid=" << app_pid
@@ -95,7 +96,9 @@ int main(int argc, char** argv) {
     auto info = uballoc::lookup_by_type_blocking(peer_type, 30000);
     if (info.owner_process >= 0 && info.address != block) {
         DataBlock* peer = static_cast<DataBlock*>(info.address);
-        while (peer->ready.load(std::memory_order_acquire) != 1) {
+        while (true) {
+            uballoc::cache_invalidate(peer, sizeof(DataBlock));
+            if (peer->ready.load(std::memory_order_acquire) == 1) break;
             ::usleep(1000);
         }
         std::cout << "  Found peer: owner=P" << info.owner_process

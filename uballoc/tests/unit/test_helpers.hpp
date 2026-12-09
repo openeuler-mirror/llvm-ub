@@ -44,17 +44,24 @@ static void cleanup_all_distributed_shms(int max_procs, const std::string& heap_
     // Register no-op log callback before any UBSE calls to silence
     // verbose UBSE runtime logs during cleanup.
     ShmProvider::provider_init();
-    ShmProvider::shm_unlink(ShmProvider::bootstrap_shm_name(heap_id));
-    ShmProvider::shm_unlink(ShmProvider::shm_registry_name(heap_id));
-    const auto names =
-        ShmProvider::shm_list_with_prefix(ShmProvider::heap_shm_prefix(heap_id));
-    for (const auto& n : names) {
-        if (!ShmProvider::heap_shm_is_valid_name(heap_id, n)) {
-            // Belongs to a heap whose id is a strict prefix of heap_id
-            // (e.g. "foo-bar-*" surfaced under the "foo-" listing) — leave it.
-            continue;
+    // Retry the entire cleanup loop a few times. On UBSE, the daemon
+    // processes detach asynchronously — the first pass detaches, and a
+    // subsequent pass (after the daemon processes the detach) can delete.
+    for (int pass = 0; pass < 3; ++pass) {
+        ShmProvider::shm_unlink(ShmProvider::bootstrap_shm_name(heap_id));
+        ShmProvider::shm_unlink(ShmProvider::shm_registry_name(heap_id));
+        const auto names =
+            ShmProvider::shm_list_with_prefix(ShmProvider::heap_shm_prefix(heap_id));
+        bool any = false;
+        for (const auto& n : names) {
+            if (!ShmProvider::heap_shm_is_valid_name(heap_id, n)) {
+                continue;
+            }
+            ShmProvider::shm_unlink(n);
+            any = true;
         }
-        ShmProvider::shm_unlink(n);
+        if (!any) break;  // all cleaned
+        ::usleep(200000);  // 200ms between passes to let daemon process detaches
     }
 }
 

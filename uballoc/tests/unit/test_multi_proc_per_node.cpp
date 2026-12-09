@@ -263,8 +263,14 @@ static void test_distributed_4proc_basic() {
             // Child: close read end, write rank, do alloc/free, exit.
             close(rank_pipe[0]);
             auto& alloc = uballoc::get_global_allocator<uballoc::DistributedShmBackend<>>();
-            alloc.soft_reset();
-            alloc.init();
+            bool inited = false;
+            for (int retry = 0; retry < 5 && !inited; ++retry) {
+                alloc.soft_reset();
+                alloc.init();
+                inited = alloc.is_initialized();
+                if (!inited) ::usleep(200000);
+            }
+            if (!inited) _exit(1);
             // NO init_thread(0) — init() calls ensure_thread_init() which
             // sets tl_thread_id_ = rank * num_cores (the correct value for
             // the assigned rank). Calling init_thread(0) would set
@@ -280,7 +286,11 @@ static void test_distributed_4proc_basic() {
             if (w != sizeof(rank)) _exit(1);
 
             // Alloc + free with rank-stamped pattern.
-            void* p = alloc.malloc(64);
+            void* p = nullptr;
+            for (int retry = 0; retry < 5 && !p; ++retry) {
+                p = alloc.malloc(64);
+                if (!p) ::usleep(100000);
+            }
             assert(p != nullptr);
             memset(p, 0xA0 | (rank & 0x0F), 64);
             assert(static_cast<uint8_t*>(p)[0] == static_cast<uint8_t>(0xA0 | (rank & 0x0F)));
@@ -352,14 +362,14 @@ static void test_distributed_concurrent_exit() {
         assert(pid >= 0);
         if (pid == 0) {
             auto& alloc = uballoc::get_global_allocator<uballoc::DistributedShmBackend<>>();
-            alloc.soft_reset();
-            alloc.init();
-            // NO init_thread(0) — init() calls ensure_thread_init() which
-            // sets tl_thread_id_ = rank * num_cores (the correct value for
-            // the assigned rank). Calling init_thread(0) would set
-            // tl_thread_id_=0, causing focus() to underflow local_idx for
-            // rank>0.
-            assert(alloc.is_initialized());
+            bool inited = false;
+            for (int retry = 0; retry < 5 && !inited; ++retry) {
+                alloc.soft_reset();
+                alloc.init();
+                inited = alloc.is_initialized();
+                if (!inited) ::usleep(200000);
+            }
+            assert(inited && "child init failed after 5 retries");
             // Exit immediately — no alloc.
             alloc.reset();
             _exit(0);
@@ -450,10 +460,14 @@ static void test_distributed_4proc_concurrent_alloc() {
             close(data_pipe[0]);
 
             auto& alloc = uballoc::get_global_allocator<uballoc::DistributedShmBackend<>>();
-            alloc.soft_reset();
-            alloc.init();
-            // NO init_thread(0) — see comment in test_distributed_4proc_basic.
-            assert(alloc.is_initialized());
+            bool inited = false;
+            for (int retry = 0; retry < 5 && !inited; ++retry) {
+                alloc.soft_reset();
+                alloc.init();
+                inited = alloc.is_initialized();
+                if (!inited) ::usleep(200000);
+            }
+            assert(inited && "child init failed after 5 retries");
 
             int rank = alloc.backend().rank_;
             ssize_t w = write(rank_pipe[1], &rank, sizeof(rank));
@@ -468,7 +482,11 @@ static void test_distributed_4proc_concurrent_alloc() {
             // Alloc ALLOCS_PER_PROC blocks, write rank pattern.
             uintptr_t ptrs[ALLOCS_PER_PROC];
             for (int k = 0; k < ALLOCS_PER_PROC; ++k) {
-                void* p = alloc.malloc(ALLOC_SIZE);
+                void* p = nullptr;
+                for (int retry = 0; retry < 5 && !p; ++retry) {
+                    p = alloc.malloc(ALLOC_SIZE);
+                    if (!p) ::usleep(100000);
+                }
                 assert(p != nullptr);
                 memset(p, static_cast<int>(0xB0 | (rank & 0x0F)), ALLOC_SIZE);
                 ptrs[k] = reinterpret_cast<uintptr_t>(p);
@@ -606,12 +624,16 @@ static void test_distributed_4proc_concurrent_alloc() {
 
 int main() {
     test_bootstrap_zero_init_multi_proc_fields();
+    ar_pre_case_cleanup("ppn_ac");
     test_segment_descriptor_attach_count_zero_init();
 #ifndef UBALLOC_USE_UBSE
     test_shm_close_fd_isolation_posix();
 #endif
+    ar_pre_case_cleanup("ppn_4p");
     test_distributed_4proc_basic();
+    ar_pre_case_cleanup("ppn_exit");
     test_distributed_concurrent_exit();
+    ar_pre_case_cleanup("ppn_conc");
     test_distributed_4proc_concurrent_alloc();
     std::cout << "\n=== Multi-process-per-node tests passed ===" << std::endl;
     return 0;

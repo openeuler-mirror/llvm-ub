@@ -38,6 +38,21 @@ struct DistributedConfig {
     std::array<size_t, MAX_PROCESSES> slab_count_small;
     std::array<size_t, MAX_PROCESSES> slab_count_large;
     std::array<size_t, MAX_PROCESSES> huge_slots;
+    // CC: heap-level coherence switch. Default is set by feature-
+    // bit probing (ShmProvider::share_cacheable_supported, ub_feature bit 3
+    // = Share(CC)+): Sharing(CC)+ → true (CC), Sharing(CC)− → false (NC).
+    // UBALLOC_COHERENCE env overrides the probe (cc/nc). Each rank resolves
+    // cc_default_ independently (env + probe); config is per-rank local, not
+    // shared-memory broadcast. Consistency across ranks relies on uniform
+    // ub_feature (same fabric) and uniform env (deployment responsibility).
+    // The setting is heap-wide uniform per AR.md CC (c) ("heap-level switch
+    // recommended for v1; segments are the flag carrier, avoiding shared-
+    // layout upheaval"). Metadata segments follow cc_default_ too (on
+    // Sharing(CC)+ fabrics a NC O_SYNC open is rejected by the device driver,
+    // so metadata must be CC). The EFFECTIVE per-segment coherence is recorded
+    // in SegmentDescriptor.coherence_flags so borrowers always match the real
+    // backing even when a CC create degraded to NC.
+    bool cc_default_ = false;
 };
 
 struct DistributedVALayout {
@@ -516,6 +531,9 @@ public:
         if (!heartbeat_enabled_) return;
         bootstrap_block_->slots[rank_].heartbeat_seq
             .fetch_add(1, std::memory_order_release);
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_writeback_inner(&bootstrap_block_->slots[rank_].heartbeat_seq, sizeof(*&bootstrap_block_->slots[rank_].heartbeat_seq));
+            }
     }
 
     // Return true if peer_rank's heartbeat is stale.
@@ -536,6 +554,10 @@ public:
     bool is_peer_heartbeat_stale(int peer_rank, uint64_t now_ns) {
         if (!bootstrap_block_ || peer_rank < 0 ||
             peer_rank >= static_cast<int>(MAX_PROCESSES)) return false;
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_invalidate_inner(&bootstrap_block_->slots[peer_rank].pid, sizeof(*&bootstrap_block_->slots[peer_rank].pid));
+                cache_invalidate_inner(&bootstrap_block_->slots[peer_rank].heartbeat_seq, sizeof(*&bootstrap_block_->slots[peer_rank].heartbeat_seq));
+            }
         int32_t pid = bootstrap_block_->slots[peer_rank].pid.load(
             std::memory_order_acquire);
         if (pid == 0) return false;  // slot empty — no peer there
@@ -589,6 +611,27 @@ public:
             config_.slab_count_small[pid], config_.slab_count_large[pid]);
         size_t offsets[] = {sl.seg_dir_small_offset, sl.seg_dir_large_offset, sl.seg_dir_huge_offset};
         return reinterpret_cast<SegmentDirectory*>(meta + offsets[bracket]);
+    }
+
+    // CC: read a remote segment's recorded coherence contract from its
+    // descriptor. Returns true if the lender created this segment cacheable
+    // (CC), false for NC. Safe to call before attaching the segment itself —
+    // the descriptor lives in the METADATA region, which is always attached
+    // first. Used by attach_all_remote_regions and attach_data_segment to
+    // match the lender's O_SYNC-vs-plain-open contract.
+    bool segment_is_cc(int pid, int bracket, int seg_idx) {
+        SegmentDirectory* dir = segment_directory(pid, bracket);
+        if (!dir) return false;
+        if (static_cast<size_t>(seg_idx) >= MAX_SEGMENTS) return false;
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&dir->descs[seg_idx], sizeof(SegmentDescriptor));
+        }
+        uint32_t ready = dir->descs[seg_idx].ready.load(std::memory_order_acquire);
+        if (ready != 1u) return false;
+        // CRC guards coherence_flags (it is in the CRC span), so a ready+valid
+        // descriptor's coherence_flags is trustworthy.
+        if (dir->descs[seg_idx].crc32 != dir->descs[seg_idx].compute_checksum()) return false;
+        return dir->descs[seg_idx].coherence_flags == SegmentDescriptor::COHERENCE_CC;
     }
 
     std::atomic<uint64_t>* huge_slots_ptr(int pid) {
@@ -659,10 +702,25 @@ public:
         std::string name = ShmProviderT::bootstrap_shm_name(heap_id);
         const size_t effective_size = round_up_shm_size(BOOTSTRAP_SIZE);
 
+        // CC: determine CC mode for bootstrap shm. bootstrap_join
+        // runs before config_ is set, so replicate the same logic as
+        // GlobalAllocator::init: UBALLOC_COHERENCE env overrides; otherwise
+        // probe ub_feature Share(CC)+ for the default.
+        bool cc = false;
+        const char* coh_env = std::getenv("UBALLOC_COHERENCE");
+        if (coh_env && *coh_env) {
+            std::string coh(coh_env);
+            if (coh == "cc") cc = true;
+            else if (coh == "nc" || coh == "NC") cc = false;
+            else cc = ShmProviderT::share_cacheable_supported();  // unrecognized
+        } else {
+            cc = ShmProviderT::share_cacheable_supported();
+        }
+
         bool is_p0 = false;
         ShmHandle handle = ShmProviderT::INVALID_HANDLE;
 
-        auto create_res = ShmProviderT::shm_try_create(name, effective_size);
+        auto create_res = ShmProviderT::shm_try_create_on(name, effective_size, 0, cc);
         if (is_ok(create_res)) {
             handle = unwrap(create_res);
             is_p0 = true;
@@ -671,7 +729,7 @@ public:
             if (err.kind != ErrorKind::ShmExists) {
                 return err;
             }
-            auto attach_res = ShmProviderT::shm_attach(name);
+            auto attach_res = ShmProviderT::shm_attach(name, cc);
             if (is_err(attach_res)) {
                 return unwrap_err(attach_res);
             }
@@ -761,6 +819,9 @@ public:
     int claim_rank() {
         int32_t my_pid = static_cast<int32_t>(::getpid());
         for (int i = 0; i < static_cast<int>(MAX_PROCESSES); ++i) {
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&bootstrap_block_->slots[i].pid, sizeof(*&bootstrap_block_->slots[i].pid));
+        }
             int32_t pid_in_slot = bootstrap_block_->slots[i].pid.load(std::memory_order_acquire);
 
             int32_t expected = 0;
@@ -772,6 +833,11 @@ public:
                     bootstrap_block_->slots[i].generation.store(gen + 1, std::memory_order_release);
                     bootstrap_block_->slots[i].ready.store(0, std::memory_order_relaxed);
                     last_seen_generation_[i] = gen + 1;
+                    if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                        cache_writeback_inner(&bootstrap_block_->slots[i].pid, sizeof(*&bootstrap_block_->slots[i].pid));
+                        cache_writeback_inner(&bootstrap_block_->slots[i].generation, sizeof(*&bootstrap_block_->slots[i].generation));
+                        cache_writeback_inner(&bootstrap_block_->slots[i].ready, sizeof(*&bootstrap_block_->slots[i].ready));
+                    }
                     LOG_INFO("claim_rank: claimed slot " << i << " pid=" << my_pid << " gen=" << (gen + 1));
                     return i;
                 }
@@ -947,6 +1013,9 @@ public:
     int reclaim_dead_slot() {
         int32_t my_pid = static_cast<int32_t>(::getpid());
         for (int i = 0; i < static_cast<int>(MAX_PROCESSES); ++i) {
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&bootstrap_block_->slots[i].pid, sizeof(*&bootstrap_block_->slots[i].pid));
+        }
             int32_t pid_in_slot = bootstrap_block_->slots[i].pid.load(std::memory_order_acquire);
             if (pid_in_slot == 0 || pid_in_slot == my_pid) continue;
 
@@ -975,8 +1044,14 @@ public:
             if (metadata_size > 0) {
                 bootstrap_block_->metadata_sizes[rank].store(
                     metadata_size, std::memory_order_release);
+                    if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                        cache_writeback_inner(&bootstrap_block_->metadata_sizes[rank], sizeof(*&bootstrap_block_->metadata_sizes[rank]));
+                    }
             }
             bootstrap_block_->slots[rank].ready.store(1, std::memory_order_release);
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_writeback_inner(&bootstrap_block_->slots[rank].ready, sizeof(*&bootstrap_block_->slots[rank].ready));
+            }
             if (bootstrap_ptr_) {
                 size_t bs_size = round_up_shm_size(BOOTSTRAP_SIZE);
                 ::msync(bootstrap_ptr_, bs_size, MS_SYNC);
@@ -1003,6 +1078,10 @@ public:
         for (int k = 0; k < static_cast<int>(MAX_PROCESSES); ++k) {
             if (k == rank_) continue;
 
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_invalidate_inner(&bootstrap_block_->slots[k].pid, sizeof(*&bootstrap_block_->slots[k].pid));
+                cache_invalidate_inner(&bootstrap_block_->slots[k].ready, sizeof(*&bootstrap_block_->slots[k].ready));
+            }
             int32_t pid_in_slot = bootstrap_block_->slots[k].pid.load(std::memory_order_acquire);
             if (pid_in_slot == 0) {
                 // Slot cleared — process exited. Release our borrows on
@@ -1079,7 +1158,8 @@ public:
                     config_.slab_count_small[k], config_.slab_count_large[k]);
 
             auto res = attach_and_map_remote_region(k, METADATA, remote_sl.total_size,
-                reinterpret_cast<void*>(va_layout_.metadata_va[k]), 0, &metadata_handles_[k]);
+                reinterpret_cast<void*>(va_layout_.metadata_va[k]), 0, &metadata_handles_[k],
+                config_.cc_default_);
             if (is_err(res)) {
                 LOG_WARN("attach_new_processes: failed to attach P" << k << " metadata");
                 continue;
@@ -1100,9 +1180,12 @@ public:
             bootstrap_block_->slots[rank_].pid.compare_exchange_strong(
                 expected, 0, std::memory_order_acq_rel, std::memory_order_acquire);
             bootstrap_block_->slots[rank_].ready.store(0, std::memory_order_release);
-            // Clear heartbeat on exit so peers waiting on us don't keep
-			// treating us as a fresh-heartbeat peer.
             bootstrap_block_->slots[rank_].heartbeat_seq.store(0, std::memory_order_release);
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_writeback_inner(&bootstrap_block_->slots[rank_].pid, sizeof(*&bootstrap_block_->slots[rank_].pid));
+                cache_writeback_inner(&bootstrap_block_->slots[rank_].ready, sizeof(*&bootstrap_block_->slots[rank_].ready));
+                cache_writeback_inner(&bootstrap_block_->slots[rank_].heartbeat_seq, sizeof(*&bootstrap_block_->slots[rank_].heartbeat_seq));
+            }
             LOG_INFO("clear_bootstrap_slot: cleared slot " << rank_);
         }
     }
@@ -1279,6 +1362,15 @@ public:
 
         int seg_idx = static_cast<int>(segments_[rank_][bracket].size());
 
+        // CC: heap-level coherence switch — new data segments are
+        // created cacheable when config_.cc_default_ is set (default per
+        // ub_feature probe; see Config::cc_default_ for the full contract).
+        // cc_effective reports the REAL coherence after the provider's
+        // graceful-fallback decision; we record it in the SegmentDescriptor
+        // so borrowers always match the actual backing (CC vs NC open).
+        bool cc_requested = config_.cc_default_;
+        bool cc_effective = cc_requested;
+
         size_t seg_size;
         if (bracket == 0) {
             auto sl = SegmentLayout<Small>::compute(requested_slabs);
@@ -1295,8 +1387,19 @@ public:
 
         SegmentEntry entry;
         auto res = create_and_map_own_region(rt, seg_size,
-            reinterpret_cast<void*>(va), seg_idx, &entry.handle, provider_slot_id);
+            reinterpret_cast<void*>(va), seg_idx, &entry.handle, provider_slot_id,
+            cc_requested, &cc_effective);
         if (is_err(res)) return unwrap_err(res);
+        // CC: if a CC create was requested but the provider degraded to NC,
+        // flip the heap-level switch OFF so subsequent segments skip the CC
+        // attempt entirely (no per-segment retry cost). The fabric either
+        // supports CC or it does not — one rejection answers for the whole
+        // heap. (Campaign phase will re-probe; Code phase degrades globally.)
+        if (cc_requested && !cc_effective) {
+            LOG_WARN("CC degraded to NC for " << ShmProviderT::shm_name(heap_id_, rank_, rt, seg_idx)
+                     << " — disabling CC for this heap (UBALLOC_COHERENCE was cc)");
+            config_.cc_default_ = false;
+        }
         entry.region = unwrap(res);
         segments_[rank_][bracket].push_back(std::move(entry));
 
@@ -1310,6 +1413,9 @@ public:
         SegmentDirectory* dir = segment_directory(rank_, bracket);
         if (dir) {
             dir->count.store(static_cast<uint32_t>(seg_idx) + 1, std::memory_order_release);
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_writeback_inner(&dir->count, sizeof(*&dir->count));
+            }
             if (static_cast<size_t>(seg_idx) < MAX_SEGMENTS) {
                 std::string name = ShmProviderT::shm_name(heap_id_, rank_, rt, seg_idx);
                 std::strncpy(dir->descs[seg_idx].name, name.c_str(), 63);
@@ -1317,9 +1423,14 @@ public:
                 dir->descs[seg_idx].total_size = seg_size;
                 dir->descs[seg_idx].slab_count = requested_slabs;
                 dir->descs[seg_idx].provider_node = node;
-                // Compute CRC before publishing.
+                dir->descs[seg_idx].coherence_flags =
+                    cc_effective ? SegmentDescriptor::COHERENCE_CC
+                                 : SegmentDescriptor::COHERENCE_NC;
                 dir->descs[seg_idx].crc32 = dir->descs[seg_idx].compute_checksum();
                 dir->descs[seg_idx].ready.store(1, std::memory_order_release);
+                if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                    cache_writeback_inner(&dir->descs[seg_idx], sizeof(SegmentDescriptor));
+                }
             }
         }
 
@@ -1612,6 +1723,9 @@ public:
                     char* seg_base = static_cast<char*>(entry.region.address);
                     if (seg_base) {
                         SegmentHeader* hdr = reinterpret_cast<SegmentHeader*>(seg_base);
+                        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                            cache_invalidate_inner(&hdr->live_slab_count, sizeof(*&hdr->live_slab_count));
+                        }
                         if (hdr->live_slab_count.load(std::memory_order_acquire) == 0) {
                             detach_segment(b, static_cast<int>(s));
                             delete_segment(b, static_cast<int>(s));
@@ -1930,7 +2044,9 @@ public:
         // §9a: Use attach_with_refcount (optimistic increment BEFORE attach).
         // On mmap failure below, detach_with_refcount decrements and
         // conditionally calls shm_detach_by_name (only when refcount==0).
-        auto handle_res = attach_with_refcount(remote_pid, rt, seg_idx);
+        // CC: match the lender's recorded coherence contract.
+        bool cc = (dir->descs[seg_idx].coherence_flags == SegmentDescriptor::COHERENCE_CC);
+        auto handle_res = attach_with_refcount(remote_pid, rt, seg_idx, cc);
         if (is_err(handle_res)) return unwrap_err(handle_res);
         ShmHandle handle = unwrap(handle_res);
 
@@ -1991,9 +2107,15 @@ public:
             for (int b = 0; b < DATA_BRACKETS; ++b) {
                 SegmentDirectory* dir = segment_directory(k, b);
                 if (!dir) continue;
+                if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                    cache_invalidate_inner(&dir->count, sizeof(*&dir->count));
+                }
                 uint32_t dir_count = reinterpret_cast<const volatile uint32_t*>(&dir->count)[0];
                 int current = static_cast<int>(segments_[k][b].size());
                 for (int s = current; s < static_cast<int>(dir_count); ++s) {
+                if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                    cache_invalidate_inner(&dir->descs[s], sizeof(SegmentDescriptor));
+                }
                     if (reinterpret_cast<const volatile uint32_t*>(&dir->descs[s].ready)[0] == 1) {
                         auto res = attach_data_segment(k, b, s);
                         if (is_err(res)) {
@@ -2108,13 +2230,13 @@ public:
     // attach_with_refcount — increments refcount BEFORE attach (R1, §9a)
     // Used by attach_and_map_remote_region and attach_data_segment.
     Result<ShmHandle> attach_with_refcount(int lender_rank, RegionType type,
-                                            int seg_idx) {
+                                            int seg_idx, bool cc = false) {
         std::string name = ShmProviderT::shm_name(heap_id_, lender_rank,
                                                    static_cast<int>(type), seg_idx);
 
         if constexpr (ShmProviderT::is_single_node) {
             // POSIX: no refcount, just attach
-            return ShmProviderT::shm_attach(name);
+            return ShmProviderT::shm_attach(name, cc);
         }
 
         // UBSE: optimistic increment — reserve our slot in the refcount
@@ -2125,18 +2247,31 @@ public:
         // freshly. The R1 race is closed: the increment is visible to
         // the decrementer before we attach.
         std::atomic<uint16_t>* refc = get_refcount_ptr(lender_rank, type, seg_idx);
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&refc[my_node_index_], sizeof(*&refc[my_node_index_]));
+        }
         uint16_t before = refc[my_node_index_].load(std::memory_order_acquire);
         refc[my_node_index_].fetch_add(1, std::memory_order_acq_rel);
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_writeback_inner(&refc[my_node_index_], sizeof(*&refc[my_node_index_]));
+        }
         LOG_INFO("attach_with_refcount INC: name=" << name
                  << " lender=" << lender_rank << " type=" << static_cast<int>(type)
                  << " seg=" << seg_idx << " node=" << my_node_index_
-                 << " before=" << before << " -> " << (before + 1));
+                 << " before=" << before << " -> " << (before + 1)
+                 << (cc ? " cc=yes" : " cc=no"));
 
-        auto res = ShmProviderT::shm_attach(name);
+        auto res = ShmProviderT::shm_attach(name, cc);
         if (is_err(res)) {
             // Attach failed — undo the optimistic increment
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_invalidate_inner(&refc[my_node_index_], sizeof(*&refc[my_node_index_]));
+            }
             uint16_t prev = refc[my_node_index_]
                 .fetch_sub(1, std::memory_order_acq_rel);
+                if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                    cache_writeback_inner(&refc[my_node_index_], sizeof(*&refc[my_node_index_]));
+                }
             if (prev == 1) {
                 // We were the last refcount holder, but we never actually
                 // attached. The borrow might have been released by a
@@ -2157,14 +2292,15 @@ public:
     // to prevent premature shm_delete completion.
     Result<ShmHandle> create_with_refcount(int lender_rank, RegionType type,
                                              int seg_idx, size_t effective_size,
-                                             uint32_t provider_slot_id = 0) {
+                                             uint32_t provider_slot_id = 0,
+                                             bool cc = false, bool* cc_effective = nullptr) {
         std::string name = ShmProviderT::shm_name(heap_id_, lender_rank,
                                                    static_cast<int>(type), seg_idx);
 
         if constexpr (ShmProviderT::is_single_node) {
             // POSIX: no refcount, just create (single-node provider rejects
             // non-zero provider_slot_id inside shm_try_create_on).
-            return ShmProviderT::shm_try_create_on(name, effective_size, provider_slot_id);
+            return ShmProviderT::shm_try_create_on(name, effective_size, provider_slot_id, cc, cc_effective);
         }
 
         // UBSE: optimistic increment BEFORE shm_try_create. NOTE: the
@@ -2173,18 +2309,31 @@ public:
         // attaches as a cross-node borrower of its own shm); the provider
         // node is the lender, not a borrower, so it holds no row here.
         std::atomic<uint16_t>* refc = get_refcount_ptr(lender_rank, type, seg_idx);
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&refc[my_node_index_], sizeof(*&refc[my_node_index_]));
+        }
         uint16_t before = refc[my_node_index_].load(std::memory_order_acquire);
         refc[my_node_index_].fetch_add(1, std::memory_order_acq_rel);
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_writeback_inner(&refc[my_node_index_], sizeof(*&refc[my_node_index_]));
+        }
         LOG_INFO("create_with_refcount INC: name=" << name
                  << " lender=" << lender_rank << " type=" << static_cast<int>(type)
                  << " seg=" << seg_idx << " node=" << my_node_index_
-                 << " before=" << before << " -> " << (before + 1));
+                 << " before=" << before << " -> " << (before + 1)
+                 << (cc ? " cc=yes" : " cc=no"));
 
-        auto res = ShmProviderT::shm_try_create_on(name, effective_size, provider_slot_id);
+        auto res = ShmProviderT::shm_try_create_on(name, effective_size, provider_slot_id, cc, cc_effective);
         if (is_err(res)) {
             // Create failed — undo the optimistic increment
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_invalidate_inner(&refc[my_node_index_], sizeof(*&refc[my_node_index_]));
+            }
             uint16_t prev = refc[my_node_index_]
                 .fetch_sub(1, std::memory_order_acq_rel);
+                if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                    cache_writeback_inner(&refc[my_node_index_], sizeof(*&refc[my_node_index_]));
+                }
             if (prev == 1) {
                 // We were the last refcount holder, but we never actually
                 // created/attached. Try to release — NO_ATTACH is harmless.
@@ -2206,11 +2355,11 @@ public:
     }
 
     Result<ShmHandle> shm_try_create_registry(const std::string& name, size_t size) {
-        return ShmProviderT::shm_try_create(name, size);
+        return ShmProviderT::shm_try_create_on(name, size, 0, config_.cc_default_);
     }
 
     Result<ShmHandle> shm_attach_registry(const std::string& name) {
-        return ShmProviderT::shm_attach(name);
+        return ShmProviderT::shm_attach(name, config_.cc_default_);
     }
 
     int registry_handle_fd(ShmHandle h) {
@@ -2262,8 +2411,14 @@ public:
                      << " type=" << static_cast<int>(type) << " seg=" << seg_idx);
             return;
         }
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&refc[my_node_index_], sizeof(*&refc[my_node_index_]));
+        }
         uint16_t prev = refc[my_node_index_]
             .fetch_sub(1, std::memory_order_acq_rel);
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_writeback_inner(&refc[my_node_index_], sizeof(*&refc[my_node_index_]));
+            }
         std::string name = ShmProviderT::shm_name(heap_id_, lender_rank,
                                                    static_cast<int>(type), seg_idx);
         LOG_INFO("detach_with_refcount: name=" << name
@@ -2280,7 +2435,8 @@ public:
 
     Result<Region> create_and_map_own_region(RegionType type, size_t size, void* fixed_va,
                                                  int segment_idx = 0, ShmHandle* out_handle = nullptr,
-                                                 uint32_t provider_slot_id = 0) {
+                                                 uint32_t provider_slot_id = 0,
+                                                 bool cc = false, bool* cc_effective = nullptr) {
         size_t effective_size = round_up_shm_size(size);
         std::string name = ShmProviderT::shm_name(heap_id_, rank_, static_cast<int>(type), segment_idx);
         LOG_INFO("create_own_region: name=" << name << " logical=" << size << " effective=" << effective_size << " VA=" << fixed_va
@@ -2291,7 +2447,7 @@ public:
         // self-map detach is a no-op at OBMM level, but the daemon's
         // import_desc_cnt is still decremented — so refcounting is
         // MANDATORY to prevent premature shm_delete completion.
-        auto handle_res = create_with_refcount(rank_, type, segment_idx, effective_size, provider_slot_id);
+        auto handle_res = create_with_refcount(rank_, type, segment_idx, effective_size, provider_slot_id, cc, cc_effective);
         if (is_err(handle_res)) {
             auto err = unwrap_err(handle_res);
             if (err.kind == ErrorKind::ShmExists) {
@@ -2300,7 +2456,7 @@ public:
                 // Retry with create_with_refcount (the optimistic increment
                 // was already undone inside the previous create_with_refcount
                 // failure path).
-                handle_res = create_with_refcount(rank_, type, segment_idx, effective_size, provider_slot_id);
+                handle_res = create_with_refcount(rank_, type, segment_idx, effective_size, provider_slot_id, cc, cc_effective);
                 if (is_err(handle_res)) {
                     auto err2 = unwrap_err(handle_res);
                     if (err2.kind == ErrorKind::ShmExists) {
@@ -2313,7 +2469,7 @@ public:
                         // heap_id → same layout.
                         LOG_WARN("create_own_region: can't delete stale shm "
                                  << name << " (1024), falling back to attach");
-                        handle_res = attach_with_refcount(rank_, type, segment_idx);
+                        handle_res = attach_with_refcount(rank_, type, segment_idx, cc);
                     }
                 }
             }
@@ -2371,14 +2527,16 @@ public:
 
     Result<Region> attach_and_map_remote_region(int remote_pid, RegionType type,
                                                      size_t expected_size, void* fixed_va,
-                                                     int segment_idx = 0, ShmHandle* out_handle = nullptr) {
+                                                     int segment_idx = 0, ShmHandle* out_handle = nullptr,
+                                                     bool cc = false) {
         size_t effective_size = round_up_shm_size(expected_size);
         std::string name = ShmProviderT::shm_name(heap_id_, remote_pid, static_cast<int>(type), segment_idx);
-        LOG_INFO("attach_remote_region: name=" << name << " expected=" << expected_size << " effective=" << effective_size << " VA=" << fixed_va);
+        LOG_INFO("attach_remote_region: name=" << name << " expected=" << expected_size << " effective=" << effective_size << " VA=" << fixed_va
+                 << (cc ? " cc=yes" : " cc=no"));
         // §9a: Use attach_with_refcount (optimistic increment BEFORE attach).
         // On mmap failure below, detach_with_refcount decrements and
         // conditionally calls shm_detach_by_name (only when refcount==0).
-        auto handle_res = attach_with_refcount(remote_pid, type, segment_idx);
+        auto handle_res = attach_with_refcount(remote_pid, type, segment_idx, cc);
         if (is_err(handle_res)) {
             return unwrap_err(handle_res);
         }
@@ -2450,7 +2608,8 @@ public:
 
         if (rank_ == 0) {
             auto res = create_and_map_own_region(METADATA, metadata_size,
-                reinterpret_cast<void*>(va_layout_.metadata_va[0]), 0, &metadata_handles_[0]);
+                reinterpret_cast<void*>(va_layout_.metadata_va[0]), 0, &metadata_handles_[0],
+                0, config_.cc_default_);
             if (is_err(res)) return unwrap_err(res);
             metadata_regions_[0] = unwrap(res);
         }
@@ -2489,7 +2648,8 @@ public:
 
         if (rank_ != 0) {
             auto res = create_and_map_own_region(METADATA, metadata_size,
-                reinterpret_cast<void*>(va_layout_.metadata_va[rank_]), 0, &metadata_handles_[rank_]);
+                reinterpret_cast<void*>(va_layout_.metadata_va[rank_]), 0, &metadata_handles_[rank_],
+                0, config_.cc_default_);
             if (is_err(res)) return unwrap_err(res);
             metadata_regions_[rank_] = unwrap(res);
         }
@@ -2559,16 +2719,19 @@ public:
             LOG_INFO("attach_remote: k=" << k << " metadata_size=" << remote_sl.total_size);
 
             auto res = attach_and_map_remote_region(k, METADATA, remote_sl.total_size,
-                reinterpret_cast<void*>(va_layout_.metadata_va[k]), 0, &metadata_handles_[k]);
+                reinterpret_cast<void*>(va_layout_.metadata_va[k]), 0, &metadata_handles_[k],
+                config_.cc_default_);
             if (is_err(res)) return unwrap_err(res);
             metadata_regions_[k] = unwrap(res);
 
             if (config_.slab_count_small[k] > 0) {
                 auto sl = SegmentLayout<Small>::compute(config_.slab_count_small[k]);
                 size_t seg_size = std::max(sl.total_size, static_cast<size_t>(ShmProviderT::min_shm_size));
+                // CC: match the lender's recorded coherence contract.
+                bool cc = segment_is_cc(k, 0, 0);
                 SegmentEntry entry;
                 res = attach_and_map_remote_region(k, DATA_SMALL, seg_size,
-                    reinterpret_cast<void*>(va_layout_.data_small_va[k]), 0, &entry.handle);
+                    reinterpret_cast<void*>(va_layout_.data_small_va[k]), 0, &entry.handle, cc);
                 if (is_err(res)) return unwrap_err(res);
                 entry.region = unwrap(res);
                 segments_[k][0].push_back(std::move(entry));
@@ -2577,9 +2740,10 @@ public:
             if (config_.slab_count_large[k] > 0) {
                 auto sl = SegmentLayout<Large>::compute(config_.slab_count_large[k]);
                 size_t seg_size = std::max(sl.total_size, static_cast<size_t>(ShmProviderT::min_shm_size));
+                bool cc = segment_is_cc(k, 1, 0);
                 SegmentEntry entry;
                 res = attach_and_map_remote_region(k, DATA_LARGE, seg_size,
-                    reinterpret_cast<void*>(va_layout_.data_large_va[k]), 0, &entry.handle);
+                    reinterpret_cast<void*>(va_layout_.data_large_va[k]), 0, &entry.handle, cc);
                 if (is_err(res)) return unwrap_err(res);
                 entry.region = unwrap(res);
                 segments_[k][1].push_back(std::move(entry));
@@ -2587,9 +2751,10 @@ public:
 
             if (config_.huge_slots[k] > 0) {
                 size_t remote_data_huge_size = config_.huge_slots[k] * HugeSize::SLAB_SIZE;
+                bool cc = segment_is_cc(k, 2, 0);
                 SegmentEntry entry;
                 res = attach_and_map_remote_region(k, DATA_HUGE, remote_data_huge_size,
-                    reinterpret_cast<void*>(va_layout_.data_huge_va[k]), 0, &entry.handle);
+                    reinterpret_cast<void*>(va_layout_.data_huge_va[k]), 0, &entry.handle, cc);
                 if (is_err(res)) return unwrap_err(res);
                 entry.region = unwrap(res);
                 segments_[k][2].push_back(std::move(entry));

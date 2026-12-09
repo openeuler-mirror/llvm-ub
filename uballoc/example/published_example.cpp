@@ -92,6 +92,7 @@ int main(int argc, char* argv[]) {
         cfg->values[i] = static_cast<uint64_t>(app_pid) * 1000 + i;
     }
     cfg->ready.store(1, std::memory_order_release);
+    uballoc::cache_writeback(cfg, sizeof(ConfigBlock));
 
     // --- Blocking lookup for peer's config ---
     std::cout << "  lookup_by_type_blocking(type_id=" << peer_type << ", 30s)..." << std::endl;
@@ -108,7 +109,9 @@ int main(int argc, char* argv[]) {
 
     // Spin on the peer's ready flag (handles the data-readiness race).
     ConfigBlock* peer_cfg = static_cast<ConfigBlock*>(info.address);
-    while (peer_cfg->ready.load(std::memory_order_acquire) != 1) {
+    while (true) {
+        uballoc::cache_invalidate(peer_cfg, sizeof(ConfigBlock));
+        if (peer_cfg->ready.load(std::memory_order_acquire) == 1) break;
         ::usleep(1000);
     }
 
@@ -126,8 +129,29 @@ int main(int argc, char* argv[]) {
 
     // --- Non-blocking lookup (should also find it now) ---
     auto info2 = uballoc::lookup_by_type(peer_type);
-    assert(info2.owner_process == info.owner_process);
-    std::cout << "  Non-blocking lookup_by_type also found it: OK" << std::endl;
+    // The peer's published entry is sticky in the registry, but lookup_by_type
+    // ALSO enforces a V1 contract: "publisher exits → consumer lookup returns
+    // not-found (owner_process == -1)". If the peer finishes its work and calls
+    // finalize() between the blocking and non-blocking lookups (a real race —
+    // both processes exit immediately after verifying, with only a 1s sleep),
+    // its bootstrap slot is cleared, is_rank_alive(peer) returns false, and
+    // the non-blocking lookup returns owner_process == -1 even though the
+    // registry entry is still ACTIVE. The entry's address/size are still
+    // correct in the registry, but the shm backing it may be torn down on the
+    // peer's side — so the V1 contract is to NOT hand out a possibly-dangling
+    // pointer.
+    //
+    // Therefore the only correct assertion here is:
+    //   - if the peer is still alive: owner must match the first lookup
+    //   - if the peer has already exited: owner_process == -1 (not-found)
+    if (info2.owner_process >= 0) {
+        assert(info2.owner_process == info.owner_process);
+    }
+    std::cout << "  Non-blocking lookup_by_type"
+              << (info2.owner_process >= 0
+                      ? " also found it: OK"
+                      : " returned not-found (peer exited): OK")
+              << std::endl;
 
     uballoc::free(cfg);
     std::cout << "  Process " << rank << " complete." << std::endl;

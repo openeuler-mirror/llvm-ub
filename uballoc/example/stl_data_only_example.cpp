@@ -124,6 +124,7 @@ int main(int argc, char** argv) {
             uballoc::ShmVector<int> v;
 
             for (int i = 1; i <= 5; ++i) v.push_back(i * 10);
+            uballoc::cache_writeback(v.data(), v.size() * sizeof(int));
 
             std::cout << "  vector object address (stack): " << &v
                       << "\n  vector data buffer address (shm): " << v.data()
@@ -142,6 +143,7 @@ int main(int argc, char** argv) {
             desc = uballoc::shm_new<PublishedVector>(uballoc::pub_tid{TYPE_VEC_DESC});
             desc->data = v.data();
             desc->size = v.size();
+            uballoc::cache_writeback(desc, sizeof(PublishedVector));
             std::cout << "  Published descriptor at " << desc
                       << " -> {data=" << desc->data
                       << ", size=" << desc->size << "}" << std::endl;
@@ -180,6 +182,7 @@ int main(int argc, char** argv) {
         }
 
         auto* desc = static_cast<PublishedVector*>(info.address);
+        uballoc::cache_invalidate(desc, sizeof(PublishedVector));
         std::cout << "  descriptor -> " << desc
                   << " (owner=P" << info.owner_process << ")"
                   << "\n  {data=" << desc->data
@@ -195,6 +198,7 @@ int main(int argc, char** argv) {
         size_t size = desc->size;
 
         assert(size == 5);
+        uballoc::cache_invalidate(data, size * sizeof(int));
         for (size_t i = 0; i < size; ++i) {
             assert(data[i] == static_cast<int>((i + 1) * 10));
         }

@@ -86,11 +86,14 @@ int main(int argc, char** argv) {
         block->timestamp = static_cast<uint64_t>(::time(nullptr));
         std::snprintf(block->message, sizeof(block->message), "Hello from P0");
         block->ready.store(1, std::memory_order_release);
+        uballoc::cache_writeback(block, sizeof(DataBlock));
 
         std::cout << "  P0: allocated+published at " << block << std::endl;
 
         // Wait for P1 to signal completion (it writes 'D' into the message).
-        while (block->ready.load(std::memory_order_acquire) != 2) {
+        while (true) {
+            uballoc::cache_invalidate(block, sizeof(DataBlock));
+            if (block->ready.load(std::memory_order_acquire) == 2) break;
             ::usleep(10000);
         }
         std::cout << "  P0: P1 signaled done (message='" << block->message << "')" << std::endl;
@@ -119,7 +122,9 @@ int main(int argc, char** argv) {
     }
 
     DataBlock* peer = static_cast<DataBlock*>(info.address);
-    while (peer->ready.load(std::memory_order_acquire) != 1) {
+    while (true) {
+        uballoc::cache_invalidate(peer, sizeof(DataBlock));
+        if (peer->ready.load(std::memory_order_acquire) == 1) break;
         ::usleep(1000);
     }
 
@@ -127,8 +132,6 @@ int main(int argc, char** argv) {
               << " msg='" << peer->message << "'" << std::endl;
 
     // Verify data is accessible (segment is eagerly attached, no uffd fire).
-    // The uffd handler thread is running but idle — PTEs are present,
-    // so no uffd events are generated.
     assert(peer->rank == 0);
     assert(std::strcmp(peer->message, "Hello from P0") == 0);
     std::cout << "  P1: data verified (eager attach OK, uffd idle)" << std::endl;
@@ -136,6 +139,7 @@ int main(int argc, char** argv) {
     // Signal P0 that we're done.
     std::snprintf(peer->message, sizeof(peer->message), "Done from P1");
     peer->ready.store(2, std::memory_order_release);
+    uballoc::cache_writeback(peer, sizeof(DataBlock));
 
     std::cout << "  P1: test passed — uffd handler coexists with eager attach" << std::endl;
 

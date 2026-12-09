@@ -488,6 +488,10 @@ struct Heap {
 
     void* pop(ThreadId id, B class_, SlabIndex<B> idx, Bit block) {
         SlabLocal<B>& local = slabs->local(idx);
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&local.detached, sizeof(*&local.detached));
+            cache_invalidate_inner(&local.free.dense[block.row], sizeof(*&local.free.dense[block.row]));
+        }
 
         // Reclaim safety (see delete_segment race analysis): (idx, block)
         // may be stale if the segment was reclaimed between peek() and
@@ -560,6 +564,11 @@ struct Heap {
             }
 
             SlabLocal<B>& local = slabs->local(*idx);
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                Bit pk = local.free.peek_unchecked();
+                cache_invalidate_inner(&local.detached, sizeof(*&local.detached));
+                cache_invalidate_inner(&local.free.dense[pk.row], sizeof(*&local.free.dense[pk.row]));
+            }
             // Reclaim safety (see delete_segment race analysis):
             //  - detached==1: segment was reclaimed; purge stale head, retry
             //  - detached==0 but the peeked free-bit is not set: transient
@@ -778,6 +787,10 @@ struct Heap {
         }
 
         SlabLocal<B>& local = slabs->local(idx);
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&local.owner, sizeof(*&local.owner));
+            cache_invalidate_inner(&local.free.dense[block.row], sizeof(*&local.free.dense[block.row]));
+        }
 
 #ifdef UBALLOC_RECOVER_CAS
         // disc 6 = ApplicationToSized
@@ -815,7 +828,12 @@ struct Heap {
     }
 
     void free_remote(ThreadId id, SlabIndex<B> idx) {
-        uint8_t class_raw = slabs->local(idx).class_.load(std::memory_order_relaxed);
+        SlabLocal<B>& local_ref = slabs->local(idx);
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&local_ref.class_, sizeof(*&local_ref.class_));
+            cache_invalidate_inner(&local_ref.owner, sizeof(*&local_ref.owner));
+        }
+        uint8_t class_raw = local_ref.class_.load(std::memory_order_relaxed);
         B class_ = B::from_index(class_raw).value_or(B());
 
         stat_recorder->record(id, stat::thread::EventType::Free, class_.size(), class_);
