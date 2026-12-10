@@ -41,17 +41,12 @@ static_assert(alignof(PublishedEntryV2) == 8, "PublishedEntryV2 must be 8-byte a
 
 // Meta word field extraction/packing.
 constexpr uint64_t PUBLISHED_ACTIVE_BIT  = 1ULL << 63;
-constexpr int      PUBLISHED_OWNER_SHIFT = 60;
-constexpr uint64_t PUBLISHED_OWNER_MASK  = 0x7ULL << 60;
-constexpr uint64_t PUBLISHED_ADDR_MASK   = (1ULL << 60) - 1;
+constexpr int      PUBLISHED_OWNER_SHIFT = 58;
+constexpr uint64_t PUBLISHED_OWNER_MASK  = 0x1FULL << 58;
+constexpr uint64_t PUBLISHED_ADDR_MASK   = (1ULL << 58) - 1;
 
-// The owner field is 3 bits (0x7 << 60), so it can only hold rank 0..7.
-// MAX_PROCESSES must therefore be <= 8, or a rank >= 8 would alias into the
-// address/active bits (silent publication corruption). Fail at compile time
-// rather than silently truncating at publish time.
-static_assert(MAX_PROCESSES <= 8,
-              "PUBLISHED_OWNER_MASK is 3 bits (0x7); MAX_PROCESSES must be <= 8 "
-              "or owner rank >= 8 would corrupt the meta word's address/active bits");
+static_assert(MAX_PROCESSES <= 32,
+              "PUBLISHED_OWNER_MASK is 5 bits (0x1F); MAX_PROCESSES must be <= 32");
 static_assert((PUBLISHED_OWNER_MASK >> PUBLISHED_OWNER_SHIFT) >= (MAX_PROCESSES - 1),
               "owner field width must cover the highest valid rank (MAX_PROCESSES-1)");
 

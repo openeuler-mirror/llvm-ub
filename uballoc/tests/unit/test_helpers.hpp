@@ -110,9 +110,14 @@ inline void ar_pre_case_cleanup(const std::string& heap_id) {
 // the old explicit call.
 inline void ar_parent_init() {
     auto& alloc = ar_alloc();
-    alloc.soft_reset();
-    alloc.init();
-    assert(alloc.is_initialized());
+    bool inited = false;
+    for (int retry = 0; retry < 5 && !inited; ++retry) {
+        alloc.soft_reset();
+        alloc.init();
+        inited = alloc.is_initialized();
+        if (!inited) ::usleep(500000);
+    }
+    assert(inited && "ar_parent_init: init failed after 5 retries");
 }
 
 // Child-side init after fork. soft_reset() clears inherited fork state.

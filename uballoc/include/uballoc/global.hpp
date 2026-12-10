@@ -1024,14 +1024,20 @@ public:
 
         if (reclaim_thread_) {
             bool fork_child = reclaim_thread_->stop();
-            // fork_child: inherited condvar has stale __wrefs from parent's
-            // waiters; destroying it would block in pthread_cond_destroy.
-            // Leak the object — fork children exit via _exit() (skips dtors).
             if (fork_child)
 		reclaim_thread_.release();
             else
 		reclaim_thread_.reset();
         }
+
+        // Clear slab state so init() re-initializes from scratch.
+        // Without this, fork children inherit the parent's slab pointers
+        // (local_slices, segment_counts, etc.) and bump-alloc from the
+        // parent's data segment, causing "own() slab already owned" errors.
+        // Use in-place clearing (not construction of a temporary Slab —
+        // Slab's arrays are ~10MB each, which would overflow the 8MB stack).
+        small_slab_.clear();
+        large_slab_.clear();
 
         // Disable the uffd handler and SIGSEGV handler.
         //

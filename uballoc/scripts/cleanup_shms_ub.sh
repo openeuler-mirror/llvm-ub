@@ -125,6 +125,18 @@ fi
 # Under `set -o pipefail` this is misreported as a failed pipeline, causing
 # the script to falsely abort with "ubsectl did not return a valid table".
 # Pattern matching reads the whole variable in-process — no pipe, no SIGPIPE.
+if [[ "$RAW_OUTPUT" == *"information is empty"* ]] || [[ "$RAW_OUTPUT" == *"borrow detail information is empty"* ]]; then
+    echo "  No active borrows in cluster. Checking for lender-side residual shms..."
+    # Borrows are gone (e.g. test processes exited via _exit, UBSE auto-cleanup
+    # released borrows), but lender-side shm objects may still exist. Query
+    # without -bt share to list all shms and delete matching the prefix.
+    RAW_OUTPUT=$(ubsectl display memory -t borrow_detail 2>&1)
+    if [[ "$RAW_OUTPUT" != *borrow_node* ]]; then
+        echo "  No shms in cluster — nothing to clean up."
+        exit 0
+    fi
+fi
+
 if [[ "$RAW_OUTPUT" != *borrow_node* ]]; then
     echo "  ERROR: ubsectl did not return a valid table (likely permission"
     echo "  denied, UBS_ERR_PERMISSION_DENIED=30, or ubsectl unavailable)."

@@ -960,15 +960,17 @@ public:
             }
         }
 
-        // Step 2: If not found, scan for the lowest unused node_index
+        // Step 2: If not found, scan for the lowest unused node_index.
+        // node_index is bounded by max physical nodes, not MAX_PROCESSES.
+        static constexpr uint32_t MAX_NODE_INDEX = 16;
         if (my_node_index == UINT32_MAX) {
-            bool used[MAX_PROCESSES] = {};
+            bool used[MAX_NODE_INDEX] = {};
             for (int k = 0; k < static_cast<int>(MAX_PROCESSES); ++k) {
                 uint32_t idx = bootstrap_block_->slots[k].node_index
                     .load(std::memory_order_acquire);
-                if (idx < MAX_PROCESSES) used[idx] = true;
+                if (idx < MAX_NODE_INDEX) used[idx] = true;
             }
-            for (uint32_t i = 0; i < MAX_PROCESSES; ++i) {
+            for (uint32_t i = 0; i < MAX_NODE_INDEX; ++i) {
                 if (!used[i]) {
                     my_node_index = i;
                     break;
@@ -2222,7 +2224,7 @@ public:
         } else {
             int bracket = static_cast<int>(type) - 1;  // DATA_SMALL=1→0, DATA_LARGE=2→1
             size_t idx = ((static_cast<size_t>(lender_rank) * BootstrapBlock::DATA_REFCOUNT_BRACKETS + bracket)
-                          * MAX_SEGMENTS + seg_idx) * MAX_PROCESSES;
+                          * MAX_SEGMENTS + seg_idx) * BootstrapBlock::DATA_REFCOUNT_NODES;
             return &bootstrap_block_->data_refcount[idx];
         }
     }

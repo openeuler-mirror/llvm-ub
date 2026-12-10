@@ -1,3 +1,7 @@
+# Multi-node tests: built but NOT registered as ctest (require multi-node setup).
+set(UBALLOC_MULTINODE_TEST_TARGETS
+    test_ar29_colocation)
+
 set(UBALLOC_UNIT_TEST_TARGETS
     test_issue1 test_issue2 test_issue4 test_issue5 test_issue6 test_issue7
     test_growth
@@ -31,17 +35,12 @@ set(UBALLOC_UNIT_TEST_TARGETS
     test_malloc_on
     test_ar24_coherence
     test_ar25_cache_maintenance
-    test_grow_2gb)
+    test_grow_2gb
+    test_ar29_multi_proc_colocation)
 
-foreach(_target ${UBALLOC_UNIT_TEST_TARGETS})
+foreach(_target ${UBALLOC_UNIT_TEST_TARGETS} ${UBALLOC_MULTINODE_TEST_TARGETS})
     add_executable(${_target} ${_target}.cpp)
     target_include_directories(${_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    # Match the uballoc_tests target: instantiate the templates inside the
-    # test binary. Without this, the test's inlined free functions (e.g.
-    # node_index_of -> current_allocator) can bind to libuballoc.so's
-    # instantiation while init_thread() writes the executable's own
-    # thread_local copies — the split TLS leaves tl_thread_id_ garbage in
-    # whichever copy runs the rebuild, tripping the ThreadId assert.
     target_compile_definitions(${_target} PRIVATE UBALLOC_NO_EXTERN_TEMPLATE)
     target_link_libraries(${_target} PRIVATE uballoc rt pthread)
 endforeach()

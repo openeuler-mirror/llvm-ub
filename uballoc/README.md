@@ -154,6 +154,8 @@ cd build && ctest --output-on-failure
 # 基本用法（remote_host 为 P1 所在节点的 SSH 主机名/IP）
 ./scripts/run_examples.sh node2
 ./scripts/run_examples.sh 192.168.x.x
+./scripts/run_examples.sh node2 node3           # 三节点多进程测试
+./scripts/run_examples.sh node2 node3 node4     # 四节点多进程测试
 
 # 打印 P0/P1 的完整输出（默认只显示 starting/PASS/FAIL）
 ./scripts/run_examples.sh -v node2

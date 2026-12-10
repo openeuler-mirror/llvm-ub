@@ -160,6 +160,8 @@ Two-node example regression (UBSE backend only): `scripts/run_examples.sh` runs 
 # Basic usage (remote_host is the SSH hostname/IP of the P1 node)
 ./scripts/run_examples.sh node2
 ./scripts/run_examples.sh 192.168.x.x
+./scripts/run_examples.sh node2 node3           # 3-node multi-proc test
+./scripts/run_examples.sh node2 node3 node4     # 4-node multi-proc test
 
 # Print full P0/P1 output (default: only starting/PASS/FAIL)
 ./scripts/run_examples.sh -v node2
