@@ -889,20 +889,31 @@ public:
         // after soft_reset() for the full rationale.
         bool registry_should_unlink = false;
 
+        // Decrement node_proc_count BEFORE detach_all_regions /
+        // cleanup_own_shms — detach_all_regions uses it to decide whether
+        // to skip own regions (am_last_on_node).  This must run for BOTH
+        // UBSE and POSIX: init() increments node_proc_count for both
+        // backends (the fetch_add at line ~258 is not if-guarded), so
+        // reset() must decrement for both.  Previously this was inside
+        // the UBSE-only branch (has_reliable_unreferenced_check), leaving
+        // POSIX leaking node_proc_count on every reset() — causing
+        // test_ar29_multi_proc_colocation's pc_after assertion to fail
+        // (node_proc_count stayed at 4 instead of dropping to 1 after 3
+        // children called finalize()).
+        bool am_last_on_node = false;
+        if (backend_.bootstrap_block_ && backend_.my_node_index_ < MAX_PROCESSES) {
+            uint32_t prev = backend_.bootstrap_block_->node_proc_count[backend_.my_node_index_]
+                .fetch_sub(1, std::memory_order_acq_rel);
+            am_last_on_node = (prev == 1);
+        }
+
         if constexpr (BackendT::ShmProvider::has_reliable_unreferenced_check) {
             // UBSE: full cleanup (same as destructor, since fork children
             // call _exit which skips destructors). Must run BEFORE
             // soft_reset() clears bootstrap_block_.
-            // Decrement node_proc_count FIRST so detach_all_regions
-            // knows whether to skip own regions.
-            bool am_last_on_node = false;
-            if (backend_.bootstrap_block_ && backend_.my_node_index_ < MAX_PROCESSES) {
-                uint32_t prev = backend_.bootstrap_block_->node_proc_count[backend_.my_node_index_]
-                    .fetch_sub(1, std::memory_order_acq_rel);
-                am_last_on_node = (prev == 1);
-            }
-            // The registry is shared by ALL procs on the node; only the LAST
-            // proc unlinks it (see the unlink block after soft_reset()).
+            // node_proc_count was already decremented above (shared with
+            // POSIX path); am_last_on_node drives registry unlink + the
+            // UBSE-only wait_for_unreferenced / unlink_node_shms below.
             registry_should_unlink = am_last_on_node;
 
             backend_.collect_node_shm_names();
