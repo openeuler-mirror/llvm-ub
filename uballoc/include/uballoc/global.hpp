@@ -1175,8 +1175,16 @@ public:
             backend_.bootstrap_handle_ = BackendT::INVALID_HANDLE;
         }
         backend_.heap_id_.clear();
-        backend_.va_base_ = 0;
-        backend_.va_reserved_ = false;
+        // Do NOT clear va_base_ / va_reserved_ here.  reset() uses them to
+        // decide whether to munmap the VA reservation (release_reservation
+        // checks va_reserved_).  If soft_reset clears them, a subsequent
+        // reset() skips the munmap, leaving a stale ~112TB mapping that
+        // exhausts all kCandidateBases in the next init()'s
+        // probe_and_reserve_va (all fail with EEXIST), causing
+        // create_own_region to fail with MAP_FIXED_NOREPLACE EEXIST.
+        // init() always overwrites these with fresh values from
+        // bootstrap_join, so leaving them stale between soft_reset and init
+        // is harmless.
         backend_.bootstrap_ptr_ = nullptr;
         backend_.bootstrap_block_ = nullptr;
         backend_.bootstrap_handle_ = BackendT::INVALID_HANDLE;
@@ -1390,6 +1398,16 @@ public:
                            PROT_READ | PROT_WRITE) == 0) {
                 LOG_INFO("try_enable_uffd_locked: re-created VA reservation at 0x"
                          << std::hex << va_base << std::dec);
+                // Mark va_reserved_ so create_own_region uses MAP_FIXED
+                // (overwrites this anonymous PROT_READ|PROT_WRITE mapping
+                // with the device-backed shm mapping).  Without this,
+                // va_reserved_ stays false (e.g. when probe_and_reserve_va
+                // exhausted all candidates due to a stale/inherited
+                // mapping) and create_own_region uses MAP_FIXED_NOREPLACE,
+                // which fails with EEXIST on this very mapping we just
+                // created.
+                backend_.va_reserved_ = true;
+                backend_.va_base_ = va_base;
             } else {
                 LOG_WARN("try_enable_uffd_locked: mprotect failed ("
                          << strerror(errno) << "), falling back to SIGSEGV handler");
