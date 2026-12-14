@@ -340,6 +340,18 @@ run_two_proc_example() {
     done
     local remote_extra="${quoted_args[*]}"
 
+    # Forward UBALLOC_COHERENCE to both P0 and P1 so CC/NC mode is
+    # consistent across nodes. P0 inherits it via `env` (below); P1 runs
+    # via ssh, which does NOT forward environment variables, so we inject
+    # it explicitly into the remote command string. Without this, setting
+    # UBALLOC_COHERENCE=cc causes P0 to use CC (Share(Cacheable)+) while
+    # P1 defaults to NC — cross-node reads get stale data and examples fail
+    # with silent data-mismatch (output suppressed by default).
+    local coherence_arg=""
+    if [ -n "${UBALLOC_COHERENCE:-}" ]; then
+        coherence_arg="UBALLOC_COHERENCE=$UBALLOC_COHERENCE "
+    fi
+
     separator
     echo "[$name] starting..."
     cleanup "$heap_id"
@@ -347,10 +359,12 @@ run_two_proc_example() {
     # P0 in background; LD_LIBRARY_PATH for parity with P1.
     if [ "$VERBOSE" -eq 1 ]; then
         timeout 90 env UBALLOC_HEAP_ID="$heap_id" UBALLOC_LOG_LEVEL=error \
+            ${UBALLOC_COHERENCE:+UBALLOC_COHERENCE="$UBALLOC_COHERENCE"} \
             LD_LIBRARY_PATH="$BUILD_DIR" \
             "$binary" 0 "${extra_args[@]}" 2>&1 &
     else
         timeout 90 env UBALLOC_HEAP_ID="$heap_id" UBALLOC_LOG_LEVEL=error \
+            ${UBALLOC_COHERENCE:+UBALLOC_COHERENCE="$UBALLOC_COHERENCE"} \
             LD_LIBRARY_PATH="$BUILD_DIR" \
             "$binary" 0 "${extra_args[@]}" >/dev/null 2>&1 &
     fi
@@ -363,10 +377,10 @@ run_two_proc_example() {
     # local build dir, not portable to different REMOTE_BUILD_DIR paths).
     if [ "$VERBOSE" -eq 1 ]; then
         timeout 90 "${SSH_CMD[@]}" \
-            "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" 2>&1
+            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" 2>&1
     else
         timeout 90 "${SSH_CMD[@]}" \
-            "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" >/dev/null 2>&1
+            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" >/dev/null 2>&1
     fi
     p1_rc=$?
     wait $p0_pid 2>/dev/null
@@ -430,6 +444,13 @@ run_ar29_multinode_test() {
     echo "[$name] starting..."
     cleanup "$heap_id"
 
+    # Forward UBALLOC_COHERENCE to all nodes (same rationale as
+    # run_two_proc_example above).
+    local coherence_arg=""
+    if [ -n "${UBALLOC_COHERENCE:-}" ]; then
+        coherence_arg="UBALLOC_COHERENCE=$UBALLOC_COHERENCE "
+    fi
+
     local test_bin="$BUILD_DIR/tests/unit/test_ar29_colocation"
     local remote_test_bin="${test_bin/$BUILD_DIR/$REMOTE_BUILD_DIR}"
 
@@ -456,13 +477,14 @@ run_ar29_multinode_test() {
 
     # Start node1 (local)
     timeout 180 env UBALLOC_HEAP_ID="$heap_id" UBALLOC_LOG_LEVEL=error \
+        ${UBALLOC_COHERENCE:+UBALLOC_COHERENCE="$UBALLOC_COHERENCE"} \
         LD_LIBRARY_PATH="$BUILD_DIR" "$test_bin" "$n1" > /tmp/ar29_n1.log 2>&1 &
     pids+=($!)
     sleep 10
 
     # Start node2
     timeout 180 "${SSH_CMD[@]}" \
-        "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n2" \
+        "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n2" \
         > /tmp/ar29_n2.log 2>&1 &
     pids+=($!)
     sleep 10
@@ -470,7 +492,7 @@ run_ar29_multinode_test() {
     # Start node3 (if specified)
     if [ -n "$r3" ] && [ "$n3" -gt 0 ]; then
         timeout 180 ssh "${SSH_COMMON_OPTS[@]}" -- "$r3" \
-            "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n3" \
+            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n3" \
             > /tmp/ar29_n3.log 2>&1 &
         pids+=($!)
         sleep 10
@@ -479,7 +501,7 @@ run_ar29_multinode_test() {
     # Start node4 (if specified)
     if [ -n "$r4" ] && [ "$n4" -gt 0 ]; then
         timeout 180 ssh "${SSH_COMMON_OPTS[@]}" -- "$r4" \
-            "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n4" \
+            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n4" \
             > /tmp/ar29_n4.log 2>&1 &
         pids+=($!)
     fi

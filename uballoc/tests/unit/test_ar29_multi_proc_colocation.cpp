@@ -85,10 +85,17 @@ static void test_multi_proc_claim_publish_lookup() {
     std::cout << "  Parent rank=" << parent_rank
               << " total=" << parent.total_processes() << std::endl;
 
-    // Pipes: child → parent (rank + publish-ready signal).
+    // Two pipe pairs per child:
+    //   sync_pipes[i][0..1]: child → parent (rank + publish-ready signal)
+    //   done_pipes[i][0..1]: parent → child ("lookup done, you may free+exit")
+    // The done pipe eliminates the sleep(30) race where a child frees its
+    // block before the parent finishes all N_PROCS-1 lookups (serial fork
+    // makes the first child wait ~30s for later children to init+signal).
     int sync_pipes[N_PROCS][2];
+    int done_pipes[N_PROCS][2];
     for (int i = 0; i < N_PROCS; ++i) {
         assert(pipe(sync_pipes[i]) == 0);
+        assert(pipe(done_pipes[i]) == 0);
     }
 
     std::vector<pid_t> child_pids;
@@ -98,7 +105,10 @@ static void test_multi_proc_claim_publish_lookup() {
         assert(pid >= 0);
         if (pid == 0) {
             // Child.
-            for (int j = 0; j < N_PROCS; ++j) close(sync_pipes[j][0]);
+            for (int j = 0; j < N_PROCS; ++j) {
+                close(sync_pipes[j][0]);
+                close(done_pipes[j][1]);
+            }
             auto& alloc = ar_alloc();
             alloc.soft_reset();
             alloc.init();
@@ -115,16 +125,22 @@ static void test_multi_proc_claim_publish_lookup() {
             // Signal parent: send my rank.
             assert(write(sync_pipes[i][1], &my_rank, sizeof(my_rank)) == sizeof(my_rank));
             close(sync_pipes[i][1]);
-            // Keep alive so parent can look us up. With 15 staggered forks
-            // (each waits for the child to signal), the first child may
-            // wait ~15s before parent starts looking up. Keep alive for 30s.
-            sleep(30);
+            // Wait for parent's "lookup done" signal before freeing.
+            // This replaces the old sleep(30) which raced with the parent's
+            // serial lookup loop: with 31 staggered forks, the first child's
+            // 30s sleep could expire before the parent finished all lookups,
+            // causing the child to free+finalize and the parent's lookup to
+            // find the block already gone (flaky assert failure).
+            char c;
+            assert(read(done_pipes[i][0], &c, 1) == 1);
+            close(done_pipes[i][0]);
             uballoc::free(p);
             alloc.finalize();
             _exit(0);
         }
         child_pids.push_back(pid);
         close(sync_pipes[i][1]);
+        close(done_pipes[i][0]);
         // Stagger fork: wait for this child to signal init success before
         // forking the next. UBSE's node-level borrow has a concurrency
         // limit — forking all N-1 children at once causes simultaneous
@@ -154,6 +170,14 @@ static void test_multi_proc_claim_publish_lookup() {
                   << " owner=" << info.owner_process
                   << " ptr=" << info.address
                   << " OK" << std::endl;
+    }
+
+    // Signal all children that lookups are done — they can now free+exit.
+    // This replaces the old sleep(30) timing-based approach.
+    for (int idx = 1; idx < N_PROCS; ++idx) {
+        char c = 'D';
+        assert(write(done_pipes[idx][1], &c, 1) == 1);
+        close(done_pipes[idx][1]);
     }
 
     // Wait for all children.

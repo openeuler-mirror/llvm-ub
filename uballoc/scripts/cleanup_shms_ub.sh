@@ -147,8 +147,14 @@ fi
 # does not yield a valid table, exit non-zero so callers (run_examples.sh's
 # cleanup()) can distinguish "cleaned successfully" from "could not query".
 #
-# "information is empty" means no shms exist in the cluster at all — safe to
-# exit 0 (nothing to clean up).
+# "borrow detail information is empty" is ubsectl's normal "no shms in
+# cluster" message — safe to exit 0 (nothing to clean up).  This check
+# runs AFTER the borrow_node table check below: if the output contains a
+# valid table (borrow_node header), we proceed to parse it regardless of
+# whether "information is empty" appears elsewhere in the output (e.g. in
+# a per-node subsection).  Only when the table is NOT valid do we check
+# for the "empty" message to distinguish "no shms" (exit 0) from "ubsectl
+# error" (exit 2).
 #
 # Use bash pattern matching ([[ ... == *...* ]]) instead of `echo | grep -q`:
 # `grep -q` closes its stdin once it finds a match; when the producer is a
@@ -156,12 +162,16 @@ fi
 # Under `set -o pipefail` this is misreported as a failed pipeline, causing
 # the script to falsely abort with "ubsectl did not return a valid table".
 # Pattern matching reads the whole variable in-process — no pipe, no SIGPIPE.
-if [[ "$RAW_OUTPUT" == *"information is empty"* ]] || [[ "$RAW_OUTPUT" == *"borrow detail information is empty"* ]]; then
-    echo "  No shms in cluster — nothing to clean up."
-    exit 0
-fi
-
 if [[ "$RAW_OUTPUT" != *borrow_node* ]]; then
+    # No valid table.  Distinguish "cluster has no shms" (normal empty
+    # message) from "ubsectl failed" (permission denied, unavailable, etc.).
+    # Use the full message "borrow detail information is empty" to avoid
+    # substring false-positives (e.g. a shm name or error message that
+    # happens to contain "information is empty").
+    if [[ "$RAW_OUTPUT" == *"borrow detail information is empty"* ]]; then
+        echo "  No shms in cluster — nothing to clean up."
+        exit 0
+    fi
     echo "  ERROR: ubsectl did not return a valid table (likely permission"
     echo "  denied, UBS_ERR_PERMISSION_DENIED=30, or ubsectl unavailable)."
     echo "  First non-empty line of output:"
