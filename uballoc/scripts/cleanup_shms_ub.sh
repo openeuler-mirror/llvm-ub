@@ -1,12 +1,20 @@
 #!/bin/bash
 # Clean up UBSE shm objects for a given heap_id after a crash (UBShmProvider).
 #
-# Discovery-based: queries `ubsectl display memory -t borrow_detail -bt share`
+# Discovery-based: queries `ubsectl display memory -t borrow_detail`
 # ONCE on the local node (the UBSE daemon returns the cluster-wide view), then
 # parses the table to find every existing shm whose name starts with
 # `ub-${UBALLOC_HEAP_ID}-`.  For each shm it extracts the borrower (attacher) and
 # lender (creator) hostnames directly from the table — no need for the user
 # to pass node IPs or process count.
+#
+# We query borrow_detail WITHOUT -bt share (which lists ALL shms in the
+# cluster, including lender-side residuals whose borrows were already
+# released) rather than -bt share (which lists ONLY shms with active
+# borrows).  Using -bt share misses lender-side residuals when other heaps
+# still have active borrows — the "information is empty" fallback only
+# triggers when the ENTIRE cluster has no active borrows, so residuals
+# accumulate when any other heap is active.
 #
 # Two-phase cleanup (matches the original teardown ordering constraint):
 #   Phase 1 — detach:  every borrower node detaches from the shm
@@ -75,13 +83,19 @@ is_local_host() {
 # run_on_host HOST CMD [ARGS...]
 # If HOST is the local node → run locally. Otherwise ssh -n (so the script's
 # stdin is not consumed by ssh).
+# SSH options: BatchMode + accept-new so the script never blocks on an
+# interactive host-key prompt when ubsectl reports a node under a canonical
+# hostname that differs from the alias in known_hosts (e.g. "node3" vs
+# "openeuler2403-23187").  ConnectTimeout bounds the wait for unreachable
+# nodes.  accept-new still rejects CHANGED keys.
+SSH_COMMON_OPTS=(-o ConnectTimeout=10 -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
 run_on_host() {
     local host="$1"
     shift
     if is_local_host "$host"; then
         "$@"
     else
-        ssh -n "$host" "$(printf '%q ' "$@")"
+        ssh -n "${SSH_COMMON_OPTS[@]}" -- "$host" "$(printf '%q ' "$@")"
     fi
 }
 
@@ -102,9 +116,23 @@ strip_slot() {
 # ---------- phase 0: discover existing shms from ubsectl ----------
 
 echo "=== Phase 0: discover shms matching prefix '${PREFIX}' ==="
-echo "  querying ubsectl display memory -t borrow_detail -bt share ..."
+echo "  querying ubsectl display memory -t borrow_detail ..."
 
-RAW_OUTPUT=$(ubsectl display memory -t borrow_detail -bt share 2>&1)
+# Query borrow_detail WITHOUT -bt share: this lists ALL shms in the cluster
+# (both those with active borrows AND lender-side residuals whose borrows were
+# already released).  Querying with -bt share first and falling back to the
+# all-shms query ONLY when the output says "information is empty" is BUGGY:
+# if other heaps have active borrows, the -bt share output is non-empty (not
+# "information is empty"), so the fallback never runs, and our heap's
+# lender-side residuals (whose borrows were already released) are never
+# discovered — they accumulate as the residual memory the user observes via
+# `ubsectl display memory -t borrow_detail`.
+#
+# The all-shms query is a strict superset of -bt share: for shms with active
+# borrows, borrow_node is populated; for lender-side residuals, borrow_node is
+# empty/"-".  The parser and detach phase handle both (detach skips shms with
+# no borrowers; delete runs for all).
+RAW_OUTPUT=$(ubsectl display memory -t borrow_detail 2>&1)
 if [ -z "$RAW_OUTPUT" ]; then
     echo "  ubsectl returned no output (no shms in cluster, or ubsectl unavailable)."
     echo "  Nothing to clean up."
@@ -119,6 +147,15 @@ fi
 # does not yield a valid table, exit non-zero so callers (run_examples.sh's
 # cleanup()) can distinguish "cleaned successfully" from "could not query".
 #
+# "borrow detail information is empty" is ubsectl's normal "no shms in
+# cluster" message — safe to exit 0 (nothing to clean up).  This check
+# runs AFTER the borrow_node table check below: if the output contains a
+# valid table (borrow_node header), we proceed to parse it regardless of
+# whether "information is empty" appears elsewhere in the output (e.g. in
+# a per-node subsection).  Only when the table is NOT valid do we check
+# for the "empty" message to distinguish "no shms" (exit 0) from "ubsectl
+# error" (exit 2).
+#
 # Use bash pattern matching ([[ ... == *...* ]]) instead of `echo | grep -q`:
 # `grep -q` closes its stdin once it finds a match; when the producer is a
 # large `echo "$BIG_VAR"`, the write side receives SIGPIPE and returns 141.
@@ -126,6 +163,15 @@ fi
 # the script to falsely abort with "ubsectl did not return a valid table".
 # Pattern matching reads the whole variable in-process — no pipe, no SIGPIPE.
 if [[ "$RAW_OUTPUT" != *borrow_node* ]]; then
+    # No valid table.  Distinguish "cluster has no shms" (normal empty
+    # message) from "ubsectl failed" (permission denied, unavailable, etc.).
+    # Use the full message "borrow detail information is empty" to avoid
+    # substring false-positives (e.g. a shm name or error message that
+    # happens to contain "information is empty").
+    if [[ "$RAW_OUTPUT" == *"borrow detail information is empty"* ]]; then
+        echo "  No shms in cluster — nothing to clean up."
+        exit 0
+    fi
     echo "  ERROR: ubsectl did not return a valid table (likely permission"
     echo "  denied, UBS_ERR_PERMISSION_DENIED=30, or ubsectl unavailable)."
     echo "  First non-empty line of output:"
@@ -287,5 +333,30 @@ echo
 
 echo "=== Summary: ${detached} detached, ${deleted} deleted ==="
 echo
+# Verification: check BOTH active borrows (-bt share) AND lender-side
+# residuals (borrow_detail without -bt share lists all shms in the cluster,
+# including those whose borrows have already been released but whose lender-
+# side shm objects still exist). This catches the common _exit() residue
+# pattern where UBSE auto-cleanup released the borrows but the lender-side
+# shm objects linger.
+#
+# Use bash pattern matching + printf (not `echo "$VAR" | grep`) to avoid
+# SIGPIPE under `set -o pipefail` when ubsectl output is large: grep closes
+# its stdin once it finds a match, causing the producer to receive SIGPIPE
+# and the pipeline to falsely report failure.
 echo "--- verification: remaining ${PREFIX} shms (should be empty) ---"
-ubsectl display memory -t borrow_detail -bt share 2>/dev/null | grep "${PREFIX}" || echo "(none)"
+_v_out=$(ubsectl display memory -t borrow_detail -bt share 2>/dev/null)
+if [[ "$_v_out" == *"${PREFIX}"* ]]; then
+    echo "  active borrows (-bt share):"
+    printf '%s\n' "$_v_out" | grep "${PREFIX}"
+else
+    echo "  active borrows (-bt share): (none)"
+fi
+_v_out=$(ubsectl display memory -t borrow_detail 2>/dev/null)
+if [[ "$_v_out" == *"${PREFIX}"* ]]; then
+    echo "  lender-side residuals (all shms):"
+    printf '%s\n' "$_v_out" | grep "${PREFIX}"
+else
+    echo "  lender-side residuals (all shms): (none)"
+fi
+unset _v_out

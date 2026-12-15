@@ -78,13 +78,17 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 BUILD_DIR="${BUILD_DIR:-$PROJECT_DIR/build}"
 REMOTE_BUILD_DIR="${REMOTE_BUILD_DIR:-$BUILD_DIR}"
 REMOTE_HOST="${1:-}"
+REMOTE_HOST2="${2:-}"   # optional 3rd node
+REMOTE_HOST3="${3:-}"   # optional 4th node
 
 if [ -z "$REMOTE_HOST" ]; then
     echo "Error: remote host is required (two-node mode only)."
-    echo "Usage: $0 [-v] <remote_host>"
+    echo "Usage: $0 [-v] <remote_host> [remote_host2] [remote_host3]"
     echo "Example: $0 node2"
     echo "         $0 -v node2"
     echo "         $0 -v 192.168.x.x"
+    echo "         $0 node2 node3           # three-node test"
+    echo "         $0 node2 node3 node4     # four-node test"
     exit 1
 fi
 
@@ -116,7 +120,14 @@ fi
 
 # Array form prevents word-splitting/option injection on $REMOTE_HOST.
 # ConnectTimeout/BatchMode make probes fail fast instead of stalling ~2min.
-SSH_CMD=(ssh -o ConnectTimeout=10 -o BatchMode=yes -- "$REMOTE_HOST")
+# StrictHostKeyChecking=accept-new auto-adds unknown host keys to known_hosts
+# without prompting — needed when a node is reachable by multiple names
+# (e.g. "node3" alias resolves to canonical "openeuler2403-23187"); SSH treats
+# each name as a separate known_hosts entry, so the key known under "node3"
+# does NOT satisfy verification for "openeuler2403-23187".  accept-new still
+# rejects CHANGED keys (MITM / reinstalled OS), preserving security.
+SSH_COMMON_OPTS=(-o ConnectTimeout=10 -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+SSH_CMD=(ssh "${SSH_COMMON_OPTS[@]}" -- "$REMOTE_HOST")
 
 # ─── Pre-flight checks ───
 
@@ -139,14 +150,24 @@ echo "  SSH OK (local -> $REMOTE_HOST)."
 #    so we check the output content, not the exit code. Use a POSITIVE check
 #    (table header present) rather than grep "ERROR" — the latter would
 #    misfire on a shm whose name happens to contain "ERROR".
+# A valid ubsectl response is EITHER a table with "borrow_node" header (shms
+# exist) OR "information is empty" (no shms in cluster yet, but ubsectl works).
+# Only a response with NEITHER (e.g. "ERROR: ..." from permission denied) is
+# a problem.  Use bash pattern matching (not `grep -q`) to avoid SIGPIPE under
+# `set -o pipefail` on large ubsectl output.
+ubsectl_ok() {
+    local out="$1"
+    [[ "$out" == *"borrow_node"* ]] || [[ "$out" == *"information is empty"* ]]
+}
+
 echo "Checking ubsectl on local node..."
 if ! command -v ubsectl >/dev/null 2>&1; then
     echo "Error: ubsectl not found in PATH on local node."
     echo "cleanup_shms_ub.sh requires ubsectl to discover residual shms."
     exit 1
 fi
-if ! ubsectl display memory -t borrow_detail -bt share 2>&1 \
-        | grep -q "borrow_node"; then
+_ubo=$(ubsectl display memory -t borrow_detail 2>&1)
+if ! ubsectl_ok "$_ubo"; then
     echo "Warning: ubsectl on local node did not return a valid table"
     echo "  (likely UBS_ERR_PERMISSION_DENIED=30 under the documented RBAC roles)."
     echo "  cleanup_shms_ub.sh will fail; residual shms will accumulate and be"
@@ -160,12 +181,14 @@ if ! "${SSH_CMD[@]}" "command -v ubsectl >/dev/null 2>&1"; then
     echo "Warning: ubsectl not found in PATH on $REMOTE_HOST."
     echo "  Remote cleanup will fail; residual shms on $REMOTE_HOST will accumulate"
     echo "  and be counted in the final summary. Examples still run. Continuing..."
-elif ! "${SSH_CMD[@]}" "ubsectl display memory -t borrow_detail -bt share 2>&1 \
-        | grep -q borrow_node"; then
-    echo "Warning: ubsectl on $REMOTE_HOST did not return a valid table"
-    echo "  (likely permission denied). Remote cleanup will fail; residual shms"
-    echo "  on $REMOTE_HOST will accumulate and be counted in the final summary."
-    echo "  Examples themselves do not require ubsectl permission. Continuing..."
+else
+    _ubo=$("${SSH_CMD[@]}" "ubsectl display memory -t borrow_detail 2>&1")
+    if ! ubsectl_ok "$_ubo"; then
+        echo "Warning: ubsectl on $REMOTE_HOST did not return a valid table"
+        echo "  (likely permission denied). Remote cleanup will fail; residual shms"
+        echo "  on $REMOTE_HOST will accumulate and be counted in the final summary."
+        echo "  Examples themselves do not require ubsectl permission. Continuing..."
+    fi
 fi
 
 # 4. uffd availability probe (required by fault_handler_example).
@@ -226,14 +249,70 @@ separator() {
 CLEANUP_FAILURES=0
 cleanup() {
     local heap_id="$1"
-    local rc_local=0 rc_remote=0
+    local rc=0
     export UBALLOC_HEAP_ID="$heap_id"
-    "$CLEANUP_SCRIPT" >/dev/null 2>&1 || rc_local=$?
-    "${SSH_CMD[@]}" "UBALLOC_HEAP_ID=$heap_id bash -s" < "$CLEANUP_SCRIPT" >/dev/null 2>&1 || rc_remote=$?
-    if [ $rc_local -ne 0 ] || [ $rc_remote -ne 0 ]; then
+    # cleanup_shms_ub.sh does cluster-wide cleanup (queries all shms,
+    # SSHes to each lender node to delete). Running it once on localhost
+    # is sufficient. Running on remote nodes is counterproductive — they
+    # may not have passwordless SSH back to the lender (e.g. node2
+    # can't resolve "node1"), causing silent delete failures.
+    "$CLEANUP_SCRIPT" >/dev/null 2>&1 || rc=$?
+    if [ $rc -ne 0 ]; then
         CLEANUP_FAILURES=$((CLEANUP_FAILURES + 1))
     fi
     return 0
+}
+
+# Retry-capable cleanup for multi-node tests.  Test processes in
+# run_ar29_multinode_test exit via _exit (no finalize), so UBSE auto-cleanup
+# releases borrows asynchronously.  With 3+ nodes and many processes (e.g.
+# 11+11+10 = 32 ranks), a fixed sleep is not enough: UBSE may still be
+# releasing borrows when cleanup_shms_ub.sh runs, causing detach/delete to
+# fail and leaving lender-side residual shms visible via
+# `ubsectl display memory -t borrow_detail`.
+#
+# This function polls ubsectl for residual shms after each cleanup attempt
+# and retries until the heap is clean or max_retries is exhausted.  Unlike
+# cleanup() (which counts every cleanup_shms_ub.sh non-zero exit), this
+# function counts at most one CLEANUP_FAILURE per heap_id — only when all
+# retries are exhausted.
+#
+# Args: <heap_id> [max_retries] [wait_sec]
+cleanup_with_retry() {
+    local heap_id="$1"
+    local max_retries="${2:-3}"
+    local wait_sec="${3:-10}"
+    local prefix="ub-${heap_id}-"
+    export UBALLOC_HEAP_ID="$heap_id"
+    local attempt out
+    for attempt in $(seq 1 "$max_retries"); do
+        "$CLEANUP_SCRIPT" >/dev/null 2>&1
+        # Check for residual shms: borrow_detail (without -bt share) shows
+        # both active borrows AND lender-side residuals in a single cluster-
+        # wide view.  Use bash pattern matching (not `echo | grep`) to avoid
+        # SIGPIPE under `set -o pipefail` on large ubsectl output.
+        #
+        # ubsectl returns a table with "borrow_node" header when shms exist,
+        # or "information is empty" when no shms exist.  If neither, ubsectl
+        # itself failed (e.g. permission denied returns "ERROR: ...") — treat
+        # as "can't verify" and retry rather than falsely claiming success.
+        out=$(ubsectl display memory -t borrow_detail 2>/dev/null)
+        if [[ "$out" == *"borrow_node"* ]]; then
+            # Valid table — check whether any shm matches our heap prefix.
+            [[ "$out" != *"$prefix"* ]] && return 0
+        elif [[ "$out" == *"information is empty"* ]]; then
+            return 0  # No shms in cluster — clean.
+        fi
+        # Either residual shms found, or ubsectl failed — retry.
+        if [ "$attempt" -lt "$max_retries" ]; then
+            echo "  [cleanup] residual shms for heap '$heap_id' remain after attempt $attempt/$max_retries;"
+            echo "           waiting ${wait_sec}s for UBSE async cleanup to finish before retry..."
+            sleep "$wait_sec"
+        fi
+    done
+    echo "  [cleanup] WARNING: residual shms for heap '$heap_id' still remain after $max_retries attempts."
+    CLEANUP_FAILURES=$((CLEANUP_FAILURES + 1))
+    return 1
 }
 
 # Run a two-process example: P0 local, P1 remote via SSH.
@@ -261,24 +340,31 @@ run_two_proc_example() {
     done
     local remote_extra="${quoted_args[*]}"
 
+    # Forward UBALLOC_COHERENCE to both P0 and P1 so CC/NC mode is
+    # consistent across nodes. P0 inherits it via `env` (below); P1 runs
+    # via ssh, which does NOT forward environment variables, so we inject
+    # it explicitly into the remote command string. Without this, setting
+    # UBALLOC_COHERENCE=cc causes P0 to use CC (Share(Cacheable)+) while
+    # P1 defaults to NC — cross-node reads get stale data and examples fail
+    # with silent data-mismatch (output suppressed by default).
+    local coherence_arg=""
+    if [ -n "${UBALLOC_COHERENCE:-}" ]; then
+        coherence_arg="UBALLOC_COHERENCE=$UBALLOC_COHERENCE "
+    fi
+
     separator
     echo "[$name] starting..."
     cleanup "$heap_id"
 
-    # Inherit UBALLOC_COHERENCE from the environment (if set) so CC
-    # mode (Sharing(Cacheable)+) is forwarded to both P0 and P1.
-    local coherence_env=""
-    [ -n "$UBALLOC_COHERENCE" ] && coherence_env="UBALLOC_COHERENCE=$UBALLOC_COHERENCE"
-
     # P0 in background; LD_LIBRARY_PATH for parity with P1.
     if [ "$VERBOSE" -eq 1 ]; then
         timeout 90 env UBALLOC_HEAP_ID="$heap_id" UBALLOC_LOG_LEVEL=error \
-            $coherence_env \
+            ${UBALLOC_COHERENCE:+UBALLOC_COHERENCE="$UBALLOC_COHERENCE"} \
             LD_LIBRARY_PATH="$BUILD_DIR" \
             "$binary" 0 "${extra_args[@]}" 2>&1 &
     else
         timeout 90 env UBALLOC_HEAP_ID="$heap_id" UBALLOC_LOG_LEVEL=error \
-            $coherence_env \
+            ${UBALLOC_COHERENCE:+UBALLOC_COHERENCE="$UBALLOC_COHERENCE"} \
             LD_LIBRARY_PATH="$BUILD_DIR" \
             "$binary" 0 "${extra_args[@]}" >/dev/null 2>&1 &
     fi
@@ -291,10 +377,10 @@ run_two_proc_example() {
     # local build dir, not portable to different REMOTE_BUILD_DIR paths).
     if [ "$VERBOSE" -eq 1 ]; then
         timeout 90 "${SSH_CMD[@]}" \
-            "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error ${coherence_env:+$coherence_env }LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" 2>&1
+            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" 2>&1
     else
         timeout 90 "${SSH_CMD[@]}" \
-            "UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error ${coherence_env:+$coherence_env }LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" >/dev/null 2>&1
+            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_binary' 1 $remote_extra" >/dev/null 2>&1
     fi
     p1_rc=$?
     wait $p0_pid 2>/dev/null
@@ -342,6 +428,150 @@ run_two_proc_example "reclaim_example (sync)"      "reclaim" "$BUILD_DIR/reclaim
 run_two_proc_example "reclaim_example (async)"     "reclaim" "$BUILD_DIR/reclaim_example" async
 run_two_proc_example "cross_node_2gb_example"      "cross2g" "$BUILD_DIR/cross_node_2gb_example"
 
+# ─── AR-29 multi-node multi-proc co-location tests ───
+# These tests fork multiple processes per node (8+8=16 for two-node,
+# 6+5+5=16 for three-node), verifying all 16 ranks can publish/lookup
+# each other across nodes. Requires the ar29_colocation_test binary.
+# Skip if the binary doesn't exist or if ssh to remote fails.
+
+run_ar29_multinode_test() {
+    local name="$1"
+    local heap_id="$2"
+    local n1="$3"; local n2="$4"; local n3="${5:-0}"; local n4="${6:-0}"
+    local r2="$7"; local r3="${8:-}"; local r4="${9:-}"
+
+    separator
+    echo "[$name] starting..."
+    cleanup "$heap_id"
+
+    # Forward UBALLOC_COHERENCE to all nodes (same rationale as
+    # run_two_proc_example above).
+    local coherence_arg=""
+    if [ -n "${UBALLOC_COHERENCE:-}" ]; then
+        coherence_arg="UBALLOC_COHERENCE=$UBALLOC_COHERENCE "
+    fi
+
+    local test_bin="$BUILD_DIR/tests/unit/test_ar29_colocation"
+    local remote_test_bin="${test_bin/$BUILD_DIR/$REMOTE_BUILD_DIR}"
+
+    if [ ! -f "$test_bin" ]; then
+        echo "[$name] SKIP: $test_bin not found"
+        SKIP=$((SKIP + 1))
+        SKIPPED_EXAMPLES="$SKIPPED_EXAMPLES $name"
+        return 0
+    fi
+
+    # Copy test binary to all remotes.  SSH options (BatchMode,
+    # accept-new) are needed here too — without them scp prompts
+    # interactively for host-key verification when a node is known
+    # under a different alias (e.g. "node3" vs canonical hostname),
+    # blocking the script.
+    for r in "$r2" "$r3" "$r4"; do
+        [ -n "$r" ] && scp "${SSH_COMMON_OPTS[@]}" -q \
+            "$test_bin" "$r:$remote_test_bin" 2>/dev/null
+    done
+
+    local total=$((n1 + n2 + n3 + n4))
+    local logs=()
+    local pids=()
+
+    # Start node1 (local)
+    timeout 180 env UBALLOC_HEAP_ID="$heap_id" UBALLOC_LOG_LEVEL=error \
+        ${UBALLOC_COHERENCE:+UBALLOC_COHERENCE="$UBALLOC_COHERENCE"} \
+        LD_LIBRARY_PATH="$BUILD_DIR" "$test_bin" "$n1" > /tmp/ar29_n1.log 2>&1 &
+    pids+=($!)
+    sleep 10
+
+    # Start node2
+    timeout 180 "${SSH_CMD[@]}" \
+        "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n2" \
+        > /tmp/ar29_n2.log 2>&1 &
+    pids+=($!)
+    sleep 10
+
+    # Start node3 (if specified)
+    if [ -n "$r3" ] && [ "$n3" -gt 0 ]; then
+        timeout 180 ssh "${SSH_COMMON_OPTS[@]}" -- "$r3" \
+            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n3" \
+            > /tmp/ar29_n3.log 2>&1 &
+        pids+=($!)
+        sleep 10
+    fi
+
+    # Start node4 (if specified)
+    if [ -n "$r4" ] && [ "$n4" -gt 0 ]; then
+        timeout 180 ssh "${SSH_COMMON_OPTS[@]}" -- "$r4" \
+            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n4" \
+            > /tmp/ar29_n4.log 2>&1 &
+        pids+=($!)
+    fi
+
+    # Wait for all
+    local all_ok=1
+    local i=1
+    for pid in "${pids[@]}"; do
+        wait $pid 2>/dev/null
+        local rc=$?
+        if [ $rc -ne 0 ]; then all_ok=0; fi
+        local found=$(grep 'Found' /tmp/ar29_n${i}.log 2>/dev/null | grep -v Authorized | tail -1)
+        echo "  node$i: exit=$rc $found"
+        i=$((i + 1))
+    done
+
+    if [ "$VERBOSE" -eq 1 ]; then
+        for j in $(seq 1 $((i - 1))); do
+            echo "--- node$j ---"
+            cat /tmp/ar29_n${j}.log 2>/dev/null | grep -v 'Authorized' | grep -v '^\[I\]'
+        done
+    fi
+
+    if [ $all_ok -eq 1 ]; then
+        echo "[$name] PASS"
+        PASS=$((PASS + 1))
+    else
+        echo "[$name] FAIL"
+        FAIL=$((FAIL + 1))
+        FAILED_EXAMPLES="$FAILED_EXAMPLES $name"
+    fi
+    # Cleanup: test processes exit via _exit (no finalize), so UBSE
+    # auto-cleanup releases borrows asynchronously. With 3+ nodes and many
+    # processes, a fixed 10s sleep is not enough — UBSE may still be
+    # releasing borrows when cleanup_shms_ub.sh runs, causing detach/delete
+    # to fail and leaving lender-side residual shms. cleanup_with_retry
+    # polls ubsectl and retries until the heap is clean.
+    cleanup_with_retry "$heap_id" 3 10
+}
+
+run_ar29_multinode_test "ar29_two_node (16+16)"    "ar29_2n"  16 16  0  0  "$REMOTE_HOST" ""  ""
+if [ -n "$REMOTE_HOST2" ]; then
+    run_ar29_multinode_test "ar29_three_node (11+11+10)" "ar29_3n"  11 11 10  0  "$REMOTE_HOST" "$REMOTE_HOST2" ""
+fi
+if [ -n "$REMOTE_HOST3" ]; then
+    run_ar29_multinode_test "ar29_four_node (8+8+8+8)"  "ar29_4n"  8 8 8 8  "$REMOTE_HOST" "$REMOTE_HOST2" "$REMOTE_HOST3"
+fi
+
+# ─── Final cluster-wide cleanup ───
+# Multi-node test processes exit via _exit (no finalize), so UBSE auto-cleanup
+# releases borrows asynchronously. If the per-test cleanup_with_retry didn't
+# fully succeed (e.g., UBSE was still processing or a transient detach/delete
+# failure occurred), residual lender-side shms may remain visible via
+# `ubsectl display memory -t borrow_detail`. This final sweep catches any
+# residual across all multi-node heap_ids used above. cleanup_with_retry is
+# a no-op (quick ubsectl query, no shms found) when the per-test cleanup
+# already succeeded.
+separator
+echo "=== Final cluster-wide cleanup ==="
+# Only sweep heap_ids actually used in this run (2-node always runs;
+# 3-node and 4-node only if the corresponding remote hosts were given).
+if [ -n "$REMOTE_HOST2" ]; then
+    cleanup_with_retry "ar29_3n" 2 5
+fi
+if [ -n "$REMOTE_HOST3" ]; then
+    cleanup_with_retry "ar29_4n" 2 5
+fi
+# ar29_2n always runs; sweep last as a catch-all.
+cleanup_with_retry "ar29_2n" 2 5
+
 # ─── Summary ───
 separator
 echo ""
@@ -350,7 +580,7 @@ echo "=== Summary: $PASS passed, $FAIL failed, $SKIP skipped ==="
 [ $FAIL -gt 0 ] && echo "Failed:$FAILED_EXAMPLES"
 if [ $CLEANUP_FAILURES -gt 0 ]; then
     echo "Cleanup failures: $CLEANUP_FAILURES (residual shms may have accumulated;"
-    echo "  check 'ubsectl display memory -t borrow_detail -bt share' on both nodes)."
+    echo "  check 'ubsectl display memory -t borrow_detail' on all nodes)."
 fi
 if [ $FAIL -gt 0 ]; then
     exit 1

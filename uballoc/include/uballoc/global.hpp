@@ -889,20 +889,31 @@ public:
         // after soft_reset() for the full rationale.
         bool registry_should_unlink = false;
 
+        // Decrement node_proc_count BEFORE detach_all_regions /
+        // cleanup_own_shms — detach_all_regions uses it to decide whether
+        // to skip own regions (am_last_on_node).  This must run for BOTH
+        // UBSE and POSIX: init() increments node_proc_count for both
+        // backends (the fetch_add at line ~258 is not if-guarded), so
+        // reset() must decrement for both.  Previously this was inside
+        // the UBSE-only branch (has_reliable_unreferenced_check), leaving
+        // POSIX leaking node_proc_count on every reset() — causing
+        // test_ar29_multi_proc_colocation's pc_after assertion to fail
+        // (node_proc_count stayed at 4 instead of dropping to 1 after 3
+        // children called finalize()).
+        bool am_last_on_node = false;
+        if (backend_.bootstrap_block_ && backend_.my_node_index_ < MAX_PROCESSES) {
+            uint32_t prev = backend_.bootstrap_block_->node_proc_count[backend_.my_node_index_]
+                .fetch_sub(1, std::memory_order_acq_rel);
+            am_last_on_node = (prev == 1);
+        }
+
         if constexpr (BackendT::ShmProvider::has_reliable_unreferenced_check) {
             // UBSE: full cleanup (same as destructor, since fork children
             // call _exit which skips destructors). Must run BEFORE
             // soft_reset() clears bootstrap_block_.
-            // Decrement node_proc_count FIRST so detach_all_regions
-            // knows whether to skip own regions.
-            bool am_last_on_node = false;
-            if (backend_.bootstrap_block_ && backend_.my_node_index_ < MAX_PROCESSES) {
-                uint32_t prev = backend_.bootstrap_block_->node_proc_count[backend_.my_node_index_]
-                    .fetch_sub(1, std::memory_order_acq_rel);
-                am_last_on_node = (prev == 1);
-            }
-            // The registry is shared by ALL procs on the node; only the LAST
-            // proc unlinks it (see the unlink block after soft_reset()).
+            // node_proc_count was already decremented above (shared with
+            // POSIX path); am_last_on_node drives registry unlink + the
+            // UBSE-only wait_for_unreferenced / unlink_node_shms below.
             registry_should_unlink = am_last_on_node;
 
             backend_.collect_node_shm_names();
@@ -1024,14 +1035,20 @@ public:
 
         if (reclaim_thread_) {
             bool fork_child = reclaim_thread_->stop();
-            // fork_child: inherited condvar has stale __wrefs from parent's
-            // waiters; destroying it would block in pthread_cond_destroy.
-            // Leak the object — fork children exit via _exit() (skips dtors).
             if (fork_child)
 		reclaim_thread_.release();
             else
 		reclaim_thread_.reset();
         }
+
+        // Clear slab state so init() re-initializes from scratch.
+        // Without this, fork children inherit the parent's slab pointers
+        // (local_slices, segment_counts, etc.) and bump-alloc from the
+        // parent's data segment, causing "own() slab already owned" errors.
+        // Use in-place clearing (not construction of a temporary Slab —
+        // Slab's arrays are ~10MB each, which would overflow the 8MB stack).
+        small_slab_.clear();
+        large_slab_.clear();
 
         // Disable the uffd handler and SIGSEGV handler.
         //
@@ -1169,8 +1186,16 @@ public:
             backend_.bootstrap_handle_ = BackendT::INVALID_HANDLE;
         }
         backend_.heap_id_.clear();
-        backend_.va_base_ = 0;
-        backend_.va_reserved_ = false;
+        // Do NOT clear va_base_ / va_reserved_ here.  reset() uses them to
+        // decide whether to munmap the VA reservation (release_reservation
+        // checks va_reserved_).  If soft_reset clears them, a subsequent
+        // reset() skips the munmap, leaving a stale ~112TB mapping that
+        // exhausts all kCandidateBases in the next init()'s
+        // probe_and_reserve_va (all fail with EEXIST), causing
+        // create_own_region to fail with MAP_FIXED_NOREPLACE EEXIST.
+        // init() always overwrites these with fresh values from
+        // bootstrap_join, so leaving them stale between soft_reset and init
+        // is harmless.
         backend_.bootstrap_ptr_ = nullptr;
         backend_.bootstrap_block_ = nullptr;
         backend_.bootstrap_handle_ = BackendT::INVALID_HANDLE;
@@ -1384,6 +1409,16 @@ public:
                            PROT_READ | PROT_WRITE) == 0) {
                 LOG_INFO("try_enable_uffd_locked: re-created VA reservation at 0x"
                          << std::hex << va_base << std::dec);
+                // Mark va_reserved_ so create_own_region uses MAP_FIXED
+                // (overwrites this anonymous PROT_READ|PROT_WRITE mapping
+                // with the device-backed shm mapping).  Without this,
+                // va_reserved_ stays false (e.g. when probe_and_reserve_va
+                // exhausted all candidates due to a stale/inherited
+                // mapping) and create_own_region uses MAP_FIXED_NOREPLACE,
+                // which fails with EEXIST on this very mapping we just
+                // created.
+                backend_.va_reserved_ = true;
+                backend_.va_base_ = va_base;
             } else {
                 LOG_WARN("try_enable_uffd_locked: mprotect failed ("
                          << strerror(errno) << "), falling back to SIGSEGV handler");

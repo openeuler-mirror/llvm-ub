@@ -22,7 +22,7 @@ uballoc是专为aarch64架构、Linux操作系统下多进程多节点分布式�
 |---------|---------|
 | 三档位尺寸分级堆 | 将对象按大小划分为Small（8B–16KB，37类，4-per-doubling间距，32KB slab）、Large（16KB–2MB，28类，4-per-doubling间距，4MB slab）、Huge（≥2MB，2MB slot）三档位，每次分配匹配最接近的档位，降低内部碎片（≤25%）。 |
 | 段递进式分配 | Small/Large段按4MB→16MB→64MB→128MB阶梯增长，首次分配仅占4MB而非满段128MB，降低首次分配的内存占用（三档首次分配总计12MB vs 384MB）。Huge段保持128MB不变。 |
-| 固定VA跨进程共享 | 预留约28TB虚拟地址空间，所有节点采用相同VA基址（`DEFAULT_VA_BASE=0x200000000000`），使同一指针在所有进程语义等价，无需地址翻译。 |
+| 固定VA跨进程共享 | 预留约112TB虚拟地址空间，所有节点采用相同VA基址（`DEFAULT_VA_BASE=0x200000000000`），使同一指针在所有进程语义等价，无需地址翻译。 |
 | 基于type_id的发布/发现 | 调用`malloc(size, type_id)`一次完成分配与发布；任一进程可通过`lookup_by_type(type_id)`阻塞或非阻塞地发现其他进程发布的区域，`owner_process`通过CAS原子登记，保证一种type_id只有一个所有者。 |
 | 动态成员发现 | 设置环境变量`UBALLOC_HEAP_ID`后，进程通过自举（bootstrap）共享内存块自动发现rank与总成员数，无需提前知晓`rank`或`total_processes`。 |
 | uffd默认开启 | 构造器优先级102自动装配uffd handler线程，按需加载远端数据段；当uffd不可用时，回退至SIGSEGV fault handler。`init()`末尾亦会调用`try_enable_uffd_locked()`。 |
@@ -926,7 +926,7 @@ int uballoc::rank();
 
 **函数功能**
 
-返回集群总进程数。在动态发现路径下，返回`MAX_PROCESSES`（默认8）；在显式配置路径下，返回构造时传入的`total_processes`。
+返回集群总进程数。在动态发现路径下，返回`MAX_PROCESSES`（默认32）；在显式配置路径下，返回构造时传入的`total_processes`。
 
 **函数定义**
 

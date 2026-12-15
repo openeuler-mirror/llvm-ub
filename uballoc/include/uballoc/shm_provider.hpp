@@ -138,7 +138,7 @@ struct BootstrapBlock {
     static constexpr size_t DATA_REFCOUNT_LENDERS = MAX_PROCESSES;
     static constexpr size_t DATA_REFCOUNT_BRACKETS = 3;  // Small, Large, Huge
     static constexpr size_t DATA_REFCOUNT_SEGMENTS = MAX_SEGMENTS;
-    static constexpr size_t DATA_REFCOUNT_NODES = MAX_PROCESSES;
+    static constexpr size_t DATA_REFCOUNT_NODES = 16;  // max physical nodes (<< MAX_PROCESSES)
     static constexpr size_t DATA_REFCOUNT_SIZE =
         DATA_REFCOUNT_LENDERS * DATA_REFCOUNT_BRACKETS *
         DATA_REFCOUNT_SEGMENTS * DATA_REFCOUNT_NODES;
@@ -162,10 +162,10 @@ static constexpr uintptr_t PROCESS_STRIDE_LARGE = 0x010000000000ULL;        // 1
 static constexpr uintptr_t PROCESS_STRIDE_HUGE  = 0x18000000000ULL;        // 1.5 TB
 
 // Bracket strides: MAX_PROCESSES × per-process stride.
-static constexpr uintptr_t METADATA_STRIDE    = MAX_PROCESSES * PROCESS_STRIDE_META;    // 8 GB
-static constexpr uintptr_t DATA_SMALL_STRIDE  = MAX_PROCESSES * PROCESS_STRIDE_SMALL;   // 8 TB
-static constexpr uintptr_t DATA_LARGE_STRIDE  = MAX_PROCESSES * PROCESS_STRIDE_LARGE;   // 8 TB
-static constexpr uintptr_t DATA_HUGE_STRIDE   = MAX_PROCESSES * PROCESS_STRIDE_HUGE;     // 12 TB
+static constexpr uintptr_t METADATA_STRIDE    = MAX_PROCESSES * PROCESS_STRIDE_META;    // 32 GB
+static constexpr uintptr_t DATA_SMALL_STRIDE  = MAX_PROCESSES * PROCESS_STRIDE_SMALL;   // 32 TB
+static constexpr uintptr_t DATA_LARGE_STRIDE  = MAX_PROCESSES * PROCESS_STRIDE_LARGE;   // 32 TB
+static constexpr uintptr_t DATA_HUGE_STRIDE   = MAX_PROCESSES * PROCESS_STRIDE_HUGE;     // 48 TB
 
 // Published registry: dedicated shm after the Huge data area.
 // The registry is a direct-indexed array of PublishedEntryV2 (16 B each).
@@ -176,21 +176,28 @@ static constexpr uintptr_t REGISTRY_OFFSET =
 
 static constexpr size_t VA_RESERVATION_SIZE =
     METADATA_STRIDE + DATA_SMALL_STRIDE + DATA_LARGE_STRIDE + DATA_HUGE_STRIDE
-    + REGISTRY_VA_SIZE;  // ~28 TB + 4 GB
+    + REGISTRY_VA_SIZE;  // ~112 TB + 36 GB
 
 // Default base — used as fallback if all candidates are exhausted (per-segment mode).
 static constexpr uintptr_t DEFAULT_VA_BASE = 0x200000000000ULL;
 
-// Candidate list ordered by preference. Spacing >= VA_RESERVATION_SIZE so a
-// single conflict cannot bleed into the next candidate. All candidates fit
-// within 48-bit VA (max user VA = 256TB).
-inline constexpr std::array<uintptr_t, 6> kCandidateBases = {
-    0x200000000000ULL,   // 32TB  - preferred (matches historical default)
-    0x600000000000ULL,   // 96TB  - 1st fallback (47-bit safe)
-    0xA00000000000ULL,   // 160TB - 2nd fallback (48-bit)
-    0xC00000000000ULL,   // 192TB - 3rd fallback (48-bit)
-    0xE00000000000ULL,   // 224TB - 4th fallback (48-bit, near vDSO region)
-    0x100000000000ULL,   // 16TB  - last resort (more conflict-prone, low VA)
+// Candidate list ordered by preference. All candidates fit within 48-bit
+// VA (max user VA = 256 TB).  With MAX_PROCESSES=32 the VA reservation is
+// ~112 TB; only ONE non-overlapping candidate fits in 256 TB, so the
+// entries below OVERLAP (spacing < VA_RESERVATION_SIZE).  The overlap is
+// intentional but limited: a conflict near the HIGH edge of the preferred
+// candidate's range (e.g. at 140 TB, inside 32-144 TB) falls outside the
+// next candidate's range (16-128 TB), so the lower candidate succeeds.
+// A conflict in the wide overlap zone (e.g. 50 TB) defeats all candidates,
+// and the code falls back to per-segment mode (DEFAULT_VA_BASE) where each
+// segment's MAP_FIXED_NOREPLACE mmap fails independently — segments that
+// don't overlap the conflict still succeed.
+inline constexpr std::array<uintptr_t, 5> kCandidateBases = {
+    0x200000000000ULL,   // 32 TB - preferred (range 32-144 TB)
+    0x100000000000ULL,   // 16 TB - 1st fallback (range 16-128 TB; covers 128-144 TB gap)
+    0x80000000000ULL,    //  8 TB - 2nd fallback (range 8-120 TB; covers 120-128 TB gap)
+    0x40000000000ULL,    //  4 TB - 3rd fallback (range 4-116 TB; covers 116-120 TB gap)
+    0x20000000000ULL,    //  2 TB - 4th fallback (range 2-114 TB; covers 114-116 TB gap)
 };
 
 // Tracks whether this process (or its fork parent) created a PROT_NONE VA

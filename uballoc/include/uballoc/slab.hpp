@@ -130,6 +130,22 @@ struct Slab {
                 seg_slab_counts_[i][j] = 0;
     }
 
+    void clear() {
+        for (size_t i = 0; i < MAX_PROCESSES; ++i) {
+            for (size_t j = 0; j < MAX_SEGMENTS; ++j) {
+                local_slices[i][j] = {};
+                remote_slices[i][j] = {};
+                seg_slab_counts_[i][j] = 0;
+            }
+            segment_counts[i] = 0;
+            cumulative[i] = 0;
+        }
+        cumulative[MAX_PROCESSES] = 0;
+        total_processes = 1;
+        slabs_per_process_ = 0;
+        slabs_per_segment_ = 0;
+    }
+
     int find_process(size_t global_idx) const {
         if (slabs_per_process_ > 0) {
             size_t pid_raw = global_idx / slabs_per_process_;

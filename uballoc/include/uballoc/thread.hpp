@@ -13,7 +13,11 @@
 
 namespace uballoc {
 
-constexpr size_t MAX_PROCESSES = 8;
+// AR-29: 8 → 16 to support multi-process co-location (12 procs / 4 nodes).
+// LAYOUT_VERSION bumped 11→12 to reject mixed-version processes on the same
+// heap (BootstrapBlock layout, per-process metadata size via COUNT_THREAD,
+// and the PublishedEntryV2 meta-word owner-field width all change).
+constexpr size_t MAX_PROCESSES = 32;
 constexpr size_t MAX_NUM_CORES = 384;
 constexpr size_t COUNT_THREAD = MAX_NUM_CORES * MAX_PROCESSES;
 static_assert(COUNT_THREAD >= MAX_PROCESSES * MAX_NUM_CORES,
