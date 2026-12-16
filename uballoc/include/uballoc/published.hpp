@@ -23,8 +23,8 @@ namespace uballoc {
 //
 // meta word bit layout:
 //   [63]    active (1 = published, 0 = free or mid-publish)
-//   [62:60] owner rank (0-7)
-//   [59:0]  address offset from va_base (45 bits needed, 60 available)
+//   [62:55] owner rank (0..MAX_PROCESSES-1, 8 bits)
+//   [54:0]  address offset from va_base (47 bits needed, 55 available)
 //
 // meta == 0  →  inactive (slot free)
 //
@@ -41,12 +41,12 @@ static_assert(alignof(PublishedEntryV2) == 8, "PublishedEntryV2 must be 8-byte a
 
 // Meta word field extraction/packing.
 constexpr uint64_t PUBLISHED_ACTIVE_BIT  = 1ULL << 63;
-constexpr int      PUBLISHED_OWNER_SHIFT = 56;
-constexpr uint64_t PUBLISHED_OWNER_MASK  = 0x7FULL << 56;
-constexpr uint64_t PUBLISHED_ADDR_MASK   = (1ULL << 56) - 1;
+constexpr int      PUBLISHED_OWNER_SHIFT = 55;
+constexpr uint64_t PUBLISHED_OWNER_MASK  = 0xFFULL << 55;
+constexpr uint64_t PUBLISHED_ADDR_MASK   = (1ULL << 55) - 1;
 
-static_assert(MAX_PROCESSES <= 128,
-              "PUBLISHED_OWNER_MASK is 7 bits (0x7F); MAX_PROCESSES must be <= 128");
+static_assert(MAX_PROCESSES <= 256,
+              "PUBLISHED_OWNER_MASK is 8 bits (0xFF); MAX_PROCESSES must be <= 256");
 static_assert((PUBLISHED_OWNER_MASK >> PUBLISHED_OWNER_SHIFT) >= (MAX_PROCESSES - 1),
               "owner field width must cover the highest valid rank (MAX_PROCESSES-1)");
 

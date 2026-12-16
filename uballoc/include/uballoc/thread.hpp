@@ -13,16 +13,21 @@
 
 namespace uballoc {
 
-// 8 → 32 for multi-process co-location (AR-29), 32 → 128 for several
-// containers per node on an 8-node cluster. The VA reservation is not grown:
-// each process gets 256 GB per bracket instead of 1 TB (MAX_SEGMENTS is
-// 2048 instead of 8192). Mixing processes built for different values is
-// rejected through LAYOUT_VERSION.
-constexpr size_t MAX_PROCESSES = 128;
-constexpr size_t MAX_NUM_CORES = 384;
+// 8 → 32 for multi-process co-location (AR-29), 32 → 128, then → 256 for
+// several containers per node on an 8-node cluster. The VA reservation is
+// not grown: each process gets 128 GB per bracket instead of 1 TB
+// (MAX_SEGMENTS is 1024 instead of 8192). Mixing processes built for
+// different values is rejected through LAYOUT_VERSION.
+constexpr size_t MAX_PROCESSES = 256;
+// Thread slots per process. Thread ids are 16-bit and are not reused while
+// a process lives, so MAX_NUM_CORES * MAX_PROCESSES must fit in 16 bits:
+// 256 processes leave 255 threads per process (384 before). A thread
+// beyond that limit stops the process with an error message.
+constexpr size_t MAX_NUM_CORES = 255;
 constexpr size_t COUNT_THREAD = MAX_NUM_CORES * MAX_PROCESSES;
 static_assert(COUNT_THREAD >= MAX_PROCESSES * MAX_NUM_CORES,
               "COUNT_THREAD must accommodate MAX_PROCESSES * MAX_NUM_CORES threads");
+static_assert(COUNT_THREAD <= 65535, "thread ids are 16-bit (ThreadId stores id + 1)");
 
 class ThreadId {
 public:

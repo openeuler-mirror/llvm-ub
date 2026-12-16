@@ -155,14 +155,14 @@ static constexpr size_t BOOTSTRAP_SIZE = sizeof(BootstrapBlock);
 
 // Per-process VA strides (different per bracket). The whole reservation is
 // MAX_PROCESSES x stride, so a higher process limit goes with a smaller
-// stride. Small/Large/Huge get 256 GB each, which is exactly the most a
+// stride. Small/Large/Huge get 128 GB each, which is exactly the most a
 // process can occupy in one bracket (MAX_SEGMENTS x SEGMENT_VA_SIZE), so no
 // reserved space is unusable.
-// Metadata gets 256 MB (metadata is ~37 MB per process).
-static constexpr uintptr_t PROCESS_STRIDE_META  = 0x10000000ULL;            // 256 MB
-static constexpr uintptr_t PROCESS_STRIDE_SMALL = 0x4000000000ULL;          // 256 GB
-static constexpr uintptr_t PROCESS_STRIDE_LARGE = 0x4000000000ULL;          // 256 GB
-static constexpr uintptr_t PROCESS_STRIDE_HUGE  = 0x4000000000ULL;          // 256 GB
+// Metadata gets 128 MB (metadata is ~33 MB per process).
+static constexpr uintptr_t PROCESS_STRIDE_META  = 0x8000000ULL;             // 128 MB
+static constexpr uintptr_t PROCESS_STRIDE_SMALL = 0x2000000000ULL;         // 128 GB
+static constexpr uintptr_t PROCESS_STRIDE_LARGE = 0x2000000000ULL;         // 128 GB
+static constexpr uintptr_t PROCESS_STRIDE_HUGE  = 0x2000000000ULL;         // 128 GB
 static_assert(PROCESS_STRIDE_SMALL == MAX_SEGMENTS * SEGMENT_VA_SIZE, "stride must equal the usable space");
 static_assert(PROCESS_STRIDE_LARGE == MAX_SEGMENTS * SEGMENT_VA_SIZE, "stride must equal the usable space");
 static_assert(PROCESS_STRIDE_HUGE == MAX_SEGMENTS * SEGMENT_VA_SIZE, "stride must equal the usable space");

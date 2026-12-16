@@ -26,6 +26,11 @@ inline size_t align_up(size_t val, size_t align) {
 
 struct SharedLayout {
     static constexpr uint64_t MAGIC = 0x55BA110C00001ULL;
+    // Bumped 15→16 by the feat-interleave branch: MAX_PROCESSES raised from
+    // 128 to 256. MAX_NUM_CORES (thread slots per process) went from 384 to
+    // 255, MAX_SEGMENTS from 2048 to 1024, the per-process VA strides from
+    // 256 GB to 128 GB per bracket (metadata 256 MB → 128 MB) and the
+    // published owner field from 7 to 8 bits.
     // Bumped 14→15 by the feat-interleave branch: MAX_PROCESSES raised from
     // 32 to 128. The BootstrapBlock, the per-process metadata size, the
     // per-process VA strides (1 TB → 256 GB per bracket) and the width of the
@@ -37,7 +42,7 @@ struct SharedLayout {
     // share a heap.
     // Bumped 12→13 by AR-29: MAX_PROCESSES raised from 8 to 32, which changes
     // the BootstrapBlock and the width of the published owner field.
-    static constexpr uint32_t LAYOUT_VERSION = 15;
+    static constexpr uint32_t LAYOUT_VERSION = 16;
 
     uint64_t magic;
     uint32_t layout_version;

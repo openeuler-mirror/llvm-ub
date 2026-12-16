@@ -48,15 +48,17 @@ void test_reservation_shrank() {
 }
 
 void test_process_limit_and_thread_ids() {
-    std::cout << "[IL-5] 128 processes; thread ids and owner field still fit..." << std::endl;
-    static_assert(uballoc::MAX_PROCESSES == 128, "process limit raised to 128");
+    std::cout << "[IL-5] 256 processes; thread ids and owner field still fit..." << std::endl;
+    static_assert(uballoc::MAX_PROCESSES == 256, "process limit raised to 256");
+    static_assert(uballoc::MAX_NUM_CORES == 255, "255 threads per process keep thread ids 16-bit");
     static_assert(uballoc::COUNT_THREAD == uballoc::MAX_NUM_CORES * uballoc::MAX_PROCESSES, "");
     static_assert(uballoc::COUNT_THREAD <= 65535, "thread ids are 16-bit");
     static_assert(uballoc::MAX_SEGMENTS * uballoc::SEGMENT_VA_SIZE <= uballoc::PROCESS_STRIDE_SMALL, "");
     static_assert(uballoc::MAX_HUGE_SLOTS * uballoc::HugeSize::SLAB_SIZE <= uballoc::PROCESS_STRIDE_HUGE, "huge slots fit in their stride");
     static_assert((uballoc::PUBLISHED_OWNER_MASK >> uballoc::PUBLISHED_OWNER_SHIFT) == (uballoc::MAX_PROCESSES - 1), "owner field covers every rank");
     static_assert((uballoc::PUBLISHED_ADDR_MASK & uballoc::PUBLISHED_OWNER_MASK) == 0, "owner field must not overlap the address");
-    std::cout << "  " << uballoc::MAX_PROCESSES << " processes, " << uballoc::COUNT_THREAD << " thread ids, "
+    std::cout << "  " << uballoc::MAX_PROCESSES << " processes, " << uballoc::MAX_NUM_CORES
+              << " threads per process, " << uballoc::COUNT_THREAD << " thread ids, "
               << uballoc::MAX_SEGMENTS << " segments per bracket per process: OK" << std::endl;
 }
 
@@ -73,7 +75,7 @@ void test_per_process_sizes_fit_their_space() {
 
 void test_layout_version_bumped() {
     std::cout << "[IL-4] layout version bumped..." << std::endl;
-    static_assert(uballoc::SharedLayout::LAYOUT_VERSION >= 15, "stride and process-limit changes move addresses");
+    static_assert(uballoc::SharedLayout::LAYOUT_VERSION >= 16, "stride and process-limit changes move addresses");
     std::cout << "  LAYOUT_VERSION = " << uballoc::SharedLayout::LAYOUT_VERSION << ": OK" << std::endl;
 }
 

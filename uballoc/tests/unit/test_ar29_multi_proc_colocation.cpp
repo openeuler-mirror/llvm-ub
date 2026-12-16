@@ -53,18 +53,18 @@ static constexpr uint32_t TYPE_BASE = 1000;
 
 static void test_compile_time_constants() {
     std::cout << "[AR29-1] compile-time constants..." << std::endl;
-    static_assert(uballoc::MAX_PROCESSES == 128, "MAX_PROCESSES must be 128");
+    static_assert(uballoc::MAX_PROCESSES == 256, "MAX_PROCESSES must be 256");
     static_assert(uballoc::SharedLayout::LAYOUT_VERSION >= 13,
                   "LAYOUT_VERSION must be at least 13");
-    static_assert(uballoc::PUBLISHED_OWNER_MASK == (0x7FULL << 56),
-                  "PUBLISHED_OWNER_MASK must be 7 bits below the active bit (0x7F << 56)");
+    static_assert(uballoc::PUBLISHED_OWNER_MASK == (0xFFULL << 55),
+                  "PUBLISHED_OWNER_MASK must be 8 bits below the active bit (0xFF << 55)");
     static_assert((uballoc::PUBLISHED_OWNER_MASK >> uballoc::PUBLISHED_OWNER_SHIFT) >= (uballoc::MAX_PROCESSES - 1),
                   "owner field must cover rank 0..MAX_PROCESSES-1");
-    static_assert(uballoc::PUBLISHED_ADDR_MASK == (1ULL << 56) - 1,
-                  "PUBLISHED_ADDR_MASK must be 56 bits");
+    static_assert(uballoc::PUBLISHED_ADDR_MASK == (1ULL << 55) - 1,
+                  "PUBLISHED_ADDR_MASK must be 55 bits");
     std::cout << "  MAX_PROCESSES=" << uballoc::MAX_PROCESSES
               << " LAYOUT_VERSION=" << uballoc::SharedLayout::LAYOUT_VERSION
-              << " OWNER_MASK=0x7F<<56 (7 bits, rank 0..127) below the active bit"
+              << " OWNER_MASK=0xFF<<55 (8 bits, rank 0..255) below the active bit"
               << " OK" << std::endl;
 }
 

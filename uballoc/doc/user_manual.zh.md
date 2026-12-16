@@ -926,7 +926,7 @@ int uballoc::rank();
 
 **函数功能**
 
-返回集群总进程数。在动态发现路径下，返回`MAX_PROCESSES`（默认128）；在显式配置路径下，返回构造时传入的`total_processes`。
+返回集群总进程数。在动态发现路径下，返回`MAX_PROCESSES`（默认256）；在显式配置路径下，返回构造时传入的`total_processes`。
 
 **函数定义**
 

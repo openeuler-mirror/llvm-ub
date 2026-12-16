@@ -13,7 +13,7 @@ constexpr size_t SIZE_CACHE_LINE = 64;
 constexpr size_t SIZE_PAGE = 4096;
 
 constexpr size_t SEGMENT_VA_SIZE = 128ULL * 1024 * 1024;
-constexpr size_t MAX_SEGMENTS = 2048;
+constexpr size_t MAX_SEGMENTS = 1024;
 constexpr size_t HUGE_SLAB_SIZE = 2 * 1024 * 1024;
 constexpr size_t HUGE_SLOTS_PER_SEGMENT = SEGMENT_VA_SIZE / HUGE_SLAB_SIZE;
 constexpr size_t MAX_HUGE_SLOTS = MAX_SEGMENTS * HUGE_SLOTS_PER_SEGMENT;

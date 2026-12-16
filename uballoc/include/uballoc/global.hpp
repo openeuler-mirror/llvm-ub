@@ -822,14 +822,24 @@ public:
         }
     }
 
+    // Stops the process with a message when a thread id is outside this
+    // process's block of MAX_NUM_CORES thread slots.
+    void check_thread_slot(uint16_t thread_id, const char* where) const {
+        size_t first = rank_ * num_cores_;
+        if (thread_id >= COUNT_THREAD ||
+            static_cast<size_t>(thread_id) - first >= MAX_NUM_CORES) {
+            LOG_ERROR(where << ": thread id " << thread_id << " is outside the "
+                      << MAX_NUM_CORES << " thread slots " << first << ".."
+                      << first + MAX_NUM_CORES - 1 << " of process " << rank_
+                      << ". Thread ids are not reused, so every thread that has"
+                      << " used uballoc in this process counts toward the limit.");
+        }
+    }
+
     void ensure_thread_init() {
         if (!tl_thread_initialized_) {
             uint16_t tid = g_next_thread_id_.fetch_add(1, std::memory_order_relaxed);
-            if (tid >= COUNT_THREAD) {
-                LOG_ERROR("ensure_thread_init: thread_id " << tid
-                          << " >= COUNT_THREAD " << COUNT_THREAD
-                          << " (thread limit exceeded)");
-            }
+            check_thread_slot(tid, "uballoc: thread limit exceeded");
             tl_thread_id_ = tid;
             tl_allocator_ptr_ = nullptr;
             tl_thread_initialized_ = true;
@@ -837,11 +847,7 @@ public:
     }
 
     __attribute__((noinline)) void init_thread(uint16_t thread_id) {
-        if (thread_id >= COUNT_THREAD) {
-            LOG_ERROR("init_thread: thread_id " << thread_id
-                      << " >= COUNT_THREAD " << COUNT_THREAD
-                      << " (out-of-range thread_id)");
-        }
+        check_thread_slot(thread_id, "init_thread");
         tl_thread_id_ = thread_id;
         tl_allocator_ptr_ = nullptr;
         tl_thread_initialized_ = true;

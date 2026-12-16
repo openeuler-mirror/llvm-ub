@@ -492,7 +492,7 @@ struct Huge {
             if (!base) continue;
 
             uintptr_t lo = reinterpret_cast<uintptr_t>(base);
-            uintptr_t hi = lo + 0x4000000000ULL;  // PROCESS_STRIDE_HUGE
+            uintptr_t hi = lo + 0x2000000000ULL;  // PROCESS_STRIDE_HUGE
             if (p < lo || p >= hi) continue;
 
             uint64_t offset = p - lo;
@@ -530,7 +530,7 @@ struct Huge {
 
         if (region_base) {
             uintptr_t lo = reinterpret_cast<uintptr_t>(region_base);
-            uintptr_t hi = lo + 0x4000000000ULL;  // PROCESS_STRIDE_HUGE
+            uintptr_t hi = lo + 0x2000000000ULL;  // PROCESS_STRIDE_HUGE
             if (p >= lo && p < hi) {
                 uint64_t offset = p - lo;
                 size_t slot_index = offset / HugeSize::SLAB_SIZE;
