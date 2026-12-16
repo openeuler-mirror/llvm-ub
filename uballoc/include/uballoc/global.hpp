@@ -2114,9 +2114,10 @@ public:
             SlabIndex<Large> idx = a.large.data->into_index(*lo);
             return slab_backing_impl(*a.large.slabs, idx, 1);
         }
-        // Huge (v1.1): our rank's flat slot space. Ranks are spaced by
-        // PROCESS_STRIDE_HUGE (1.5TB) > the 1TB active slot window, so a
-        // pointer inside our window cannot belong to another rank.
+        // Huge (v1.1): our rank's flat slot space. The check is relative to
+        // our own region base and bounded by the active slot window (1 TB,
+        // equal to PROCESS_STRIDE_HUGE), so a pointer inside our window
+        // cannot belong to another rank.
         {
             uintptr_t off = reinterpret_cast<uintptr_t>(ptr)
                 - reinterpret_cast<uintptr_t>(a.huge.region_base);

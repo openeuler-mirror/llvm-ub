@@ -327,7 +327,7 @@ inline UffdFaultInfo uffd_classify(uintptr_t fault_addr) {
         uintptr_t within = offset - METADATA_STRIDE - DATA_SMALL_STRIDE;
         info.k = static_cast<int>(within / PROCESS_STRIDE_LARGE);
         info.s = static_cast<int>((within % PROCESS_STRIDE_LARGE) / SEGMENT_VA_SIZE);
-    } else if (offset < VA_RESERVATION_SIZE) {
+    } else if (offset < REGISTRY_OFFSET) {
         info.type = UFFD_FAULT_DATA_HUGE;
         info.bracket = 2;
         uintptr_t within = offset - METADATA_STRIDE - DATA_SMALL_STRIDE - DATA_LARGE_STRIDE;

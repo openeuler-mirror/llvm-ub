@@ -36,7 +36,8 @@ set(UBALLOC_UNIT_TEST_TARGETS
     test_ar24_coherence
     test_ar25_cache_maintenance
     test_grow_2gb
-    test_ar29_multi_proc_colocation)
+    test_ar29_multi_proc_colocation
+    test_interleave_layout)
 
 foreach(_target ${UBALLOC_UNIT_TEST_TARGETS} ${UBALLOC_MULTINODE_TEST_TARGETS})
     add_executable(${_target} ${_target}.cpp)

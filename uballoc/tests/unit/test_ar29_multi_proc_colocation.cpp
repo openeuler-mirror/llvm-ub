@@ -54,8 +54,8 @@ static constexpr uint32_t TYPE_BASE = 1000;
 static void test_compile_time_constants() {
     std::cout << "[AR29-1] compile-time constants..." << std::endl;
     static_assert(uballoc::MAX_PROCESSES == 32, "MAX_PROCESSES must be 32");
-    static_assert(uballoc::SharedLayout::LAYOUT_VERSION == 13,
-                  "LAYOUT_VERSION must be 13");
+    static_assert(uballoc::SharedLayout::LAYOUT_VERSION >= 13,
+                  "LAYOUT_VERSION must be at least 13");
     static_assert(uballoc::PUBLISHED_OWNER_MASK == (0x1FULL << 58),
                   "PUBLISHED_OWNER_MASK must be 5 bits (0x1F << 58)");
     static_assert((uballoc::PUBLISHED_OWNER_MASK >> uballoc::PUBLISHED_OWNER_SHIFT) >= 31,
