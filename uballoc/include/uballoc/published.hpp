@@ -41,12 +41,12 @@ static_assert(alignof(PublishedEntryV2) == 8, "PublishedEntryV2 must be 8-byte a
 
 // Meta word field extraction/packing.
 constexpr uint64_t PUBLISHED_ACTIVE_BIT  = 1ULL << 63;
-constexpr int      PUBLISHED_OWNER_SHIFT = 58;
-constexpr uint64_t PUBLISHED_OWNER_MASK  = 0x1FULL << 58;
-constexpr uint64_t PUBLISHED_ADDR_MASK   = (1ULL << 58) - 1;
+constexpr int      PUBLISHED_OWNER_SHIFT = 56;
+constexpr uint64_t PUBLISHED_OWNER_MASK  = 0x7FULL << 56;
+constexpr uint64_t PUBLISHED_ADDR_MASK   = (1ULL << 56) - 1;
 
-static_assert(MAX_PROCESSES <= 32,
-              "PUBLISHED_OWNER_MASK is 5 bits (0x1F); MAX_PROCESSES must be <= 32");
+static_assert(MAX_PROCESSES <= 128,
+              "PUBLISHED_OWNER_MASK is 7 bits (0x7F); MAX_PROCESSES must be <= 128");
 static_assert((PUBLISHED_OWNER_MASK >> PUBLISHED_OWNER_SHIFT) >= (MAX_PROCESSES - 1),
               "owner field width must cover the highest valid rank (MAX_PROCESSES-1)");
 

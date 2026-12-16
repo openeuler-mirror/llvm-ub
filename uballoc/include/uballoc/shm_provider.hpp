@@ -153,15 +153,19 @@ static_assert(sizeof(BootstrapBlock) > 0, "BootstrapBlock must be non-empty");
 static constexpr uint32_t BOOTSTRAP_MAGIC = 0xDEADBEEFu;
 static constexpr size_t BOOTSTRAP_SIZE = sizeof(BootstrapBlock);
 
-// Per-process VA strides (different per bracket).
-// Small/Large/Huge get 1 TB each: MAX_SEGMENTS (8192) x SEGMENT_VA_SIZE
-// (128 MB) is the most a process can occupy in one bracket, so a larger
-// stride only reserves address space that can never hold a segment.
-// Metadata gets 1 GB (metadata is ~16 MB per process).
-static constexpr uintptr_t PROCESS_STRIDE_META  = 0x40000000ULL;            // 1 GB
-static constexpr uintptr_t PROCESS_STRIDE_SMALL = 0x010000000000ULL;        // 1 TB
-static constexpr uintptr_t PROCESS_STRIDE_LARGE = 0x010000000000ULL;        // 1 TB
-static constexpr uintptr_t PROCESS_STRIDE_HUGE  = 0x010000000000ULL;        // 1 TB
+// Per-process VA strides (different per bracket). The whole reservation is
+// MAX_PROCESSES x stride, so a higher process limit goes with a smaller
+// stride. Small/Large/Huge get 256 GB each, which is exactly the most a
+// process can occupy in one bracket (MAX_SEGMENTS x SEGMENT_VA_SIZE), so no
+// reserved space is unusable.
+// Metadata gets 256 MB (metadata is ~37 MB per process).
+static constexpr uintptr_t PROCESS_STRIDE_META  = 0x10000000ULL;            // 256 MB
+static constexpr uintptr_t PROCESS_STRIDE_SMALL = 0x4000000000ULL;          // 256 GB
+static constexpr uintptr_t PROCESS_STRIDE_LARGE = 0x4000000000ULL;          // 256 GB
+static constexpr uintptr_t PROCESS_STRIDE_HUGE  = 0x4000000000ULL;          // 256 GB
+static_assert(PROCESS_STRIDE_SMALL == MAX_SEGMENTS * SEGMENT_VA_SIZE, "stride must equal the usable space");
+static_assert(PROCESS_STRIDE_LARGE == MAX_SEGMENTS * SEGMENT_VA_SIZE, "stride must equal the usable space");
+static_assert(PROCESS_STRIDE_HUGE == MAX_SEGMENTS * SEGMENT_VA_SIZE, "stride must equal the usable space");
 
 // Bracket strides: MAX_PROCESSES × per-process stride.
 static constexpr uintptr_t METADATA_STRIDE    = MAX_PROCESSES * PROCESS_STRIDE_META;    // 32 GB

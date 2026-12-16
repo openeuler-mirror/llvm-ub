@@ -471,6 +471,9 @@ run_ar29_multinode_test() {
             "$test_bin" "$r:$remote_test_bin" 2>/dev/null
     done
 
+    # Actual number of ranks in this run. Passed as argv[2] so the test looks
+    # up only the ranks that exist instead of uballoc::total_processes(),
+    # which is the configured capacity (MAX_PROCESSES), not the live count.
     local total=$((n1 + n2 + n3 + n4))
     local logs=()
     local pids=()
@@ -478,13 +481,13 @@ run_ar29_multinode_test() {
     # Start node1 (local)
     timeout 180 env UBALLOC_HEAP_ID="$heap_id" UBALLOC_LOG_LEVEL=error \
         ${UBALLOC_COHERENCE:+UBALLOC_COHERENCE="$UBALLOC_COHERENCE"} \
-        LD_LIBRARY_PATH="$BUILD_DIR" "$test_bin" "$n1" > /tmp/ar29_n1.log 2>&1 &
+        LD_LIBRARY_PATH="$BUILD_DIR" "$test_bin" "$n1" "$total" > /tmp/ar29_n1.log 2>&1 &
     pids+=($!)
     sleep 10
 
     # Start node2
     timeout 180 "${SSH_CMD[@]}" \
-        "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n2" \
+        "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n2 $total" \
         > /tmp/ar29_n2.log 2>&1 &
     pids+=($!)
     sleep 10
@@ -492,7 +495,7 @@ run_ar29_multinode_test() {
     # Start node3 (if specified)
     if [ -n "$r3" ] && [ "$n3" -gt 0 ]; then
         timeout 180 ssh "${SSH_COMMON_OPTS[@]}" -- "$r3" \
-            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n3" \
+            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n3 $total" \
             > /tmp/ar29_n3.log 2>&1 &
         pids+=($!)
         sleep 10
@@ -501,7 +504,7 @@ run_ar29_multinode_test() {
     # Start node4 (if specified)
     if [ -n "$r4" ] && [ "$n4" -gt 0 ]; then
         timeout 180 ssh "${SSH_COMMON_OPTS[@]}" -- "$r4" \
-            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n4" \
+            "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' $n4 $total" \
             > /tmp/ar29_n4.log 2>&1 &
         pids+=($!)
     fi

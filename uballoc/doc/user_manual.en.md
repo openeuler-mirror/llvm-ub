@@ -926,7 +926,7 @@ int uballoc::rank();
 
 **Function**
 
-Returns the total number of processes in the cluster. Under dynamic discovery, returns `MAX_PROCESSES` (default 32); under explicit configuration, returns the `total_processes` passed at construction.
+Returns the total number of processes in the cluster. Under dynamic discovery, returns `MAX_PROCESSES` (default 128); under explicit configuration, returns the `total_processes` passed at construction.
 
 **Definition**
 

@@ -22,7 +22,7 @@ void test_huge_stride_matches_usable_space() {
     static_assert(uballoc::PROCESS_STRIDE_HUGE == uballoc::MAX_SEGMENTS * uballoc::SEGMENT_VA_SIZE,
                   "a larger stride only reserves address space that can never hold a segment");
     static_assert(uballoc::PROCESS_STRIDE_HUGE == uballoc::PROCESS_STRIDE_SMALL, "");
-    std::cout << "  stride = " << (uballoc::PROCESS_STRIDE_HUGE / TB) << " TB per process: OK" << std::endl;
+    std::cout << "  stride = " << (uballoc::PROCESS_STRIDE_HUGE / GB) << " GB per process: OK" << std::endl;
 }
 
 void test_interleave_region_is_shared_and_last() {
@@ -47,9 +47,33 @@ void test_reservation_shrank() {
               << ((uballoc::VA_RESERVATION_SIZE % TB) / GB) << " GB (was 112 TB + 36 GB): OK" << std::endl;
 }
 
+void test_process_limit_and_thread_ids() {
+    std::cout << "[IL-5] 128 processes; thread ids and owner field still fit..." << std::endl;
+    static_assert(uballoc::MAX_PROCESSES == 128, "process limit raised to 128");
+    static_assert(uballoc::COUNT_THREAD == uballoc::MAX_NUM_CORES * uballoc::MAX_PROCESSES, "");
+    static_assert(uballoc::COUNT_THREAD <= 65535, "thread ids are 16-bit");
+    static_assert(uballoc::MAX_SEGMENTS * uballoc::SEGMENT_VA_SIZE <= uballoc::PROCESS_STRIDE_SMALL, "");
+    static_assert(uballoc::MAX_HUGE_SLOTS * uballoc::HugeSize::SLAB_SIZE <= uballoc::PROCESS_STRIDE_HUGE, "huge slots fit in their stride");
+    static_assert((uballoc::PUBLISHED_OWNER_MASK >> uballoc::PUBLISHED_OWNER_SHIFT) == (uballoc::MAX_PROCESSES - 1), "owner field covers every rank");
+    static_assert((uballoc::PUBLISHED_ADDR_MASK & uballoc::PUBLISHED_OWNER_MASK) == 0, "owner field must not overlap the address");
+    std::cout << "  " << uballoc::MAX_PROCESSES << " processes, " << uballoc::COUNT_THREAD << " thread ids, "
+              << uballoc::MAX_SEGMENTS << " segments per bracket per process: OK" << std::endl;
+}
+
+void test_per_process_sizes_fit_their_space() {
+    std::cout << "[IL-6] metadata and bootstrap block sizes..." << std::endl;
+    auto layout = uballoc::compute_distributed_shared_region_layout<
+        uballoc::DistributedShmBackend<>::AllocatorShared>(0, uballoc::MAX_PROCESSES, 0, 0, 0);
+    assert(layout.total_size <= uballoc::PROCESS_STRIDE_META);
+    assert(sizeof(uballoc::BootstrapBlock) <= 32ULL * 1024 * 1024);
+    std::cout << "  metadata " << (layout.total_size / (1ULL << 20)) << " MB per process (space "
+              << (uballoc::PROCESS_STRIDE_META / (1ULL << 20)) << " MB), bootstrap "
+              << (sizeof(uballoc::BootstrapBlock) / (1ULL << 20)) << " MB: OK" << std::endl;
+}
+
 void test_layout_version_bumped() {
     std::cout << "[IL-4] layout version bumped..." << std::endl;
-    static_assert(uballoc::SharedLayout::LAYOUT_VERSION >= 14, "stride change moves addresses");
+    static_assert(uballoc::SharedLayout::LAYOUT_VERSION >= 15, "stride and process-limit changes move addresses");
     std::cout << "  LAYOUT_VERSION = " << uballoc::SharedLayout::LAYOUT_VERSION << ": OK" << std::endl;
 }
 
@@ -58,6 +82,8 @@ void test_layout_version_bumped() {
 int main() {
     test_huge_stride_matches_usable_space();
     test_interleave_region_is_shared_and_last();
+    test_process_limit_and_thread_ids();
+    test_per_process_sizes_fit_their_space();
     test_reservation_shrank();
     test_layout_version_bumped();
     std::cout << "\n=== Interleave layout tests passed ===" << std::endl;
