@@ -57,11 +57,13 @@ constexpr uint32_t DEFAULT_MAX_TYPE_ID = 1'000'000;
 // the user might configure). 4 GB accommodates 256M entries.
 constexpr size_t REGISTRY_VA_SIZE = 4ULL << 30;  // 4 GB
 
-// Per-chunk shm cap. The UBSE daemon rejects shm creates above ~160 MB
-// with UBS_ENGINE_ERR_OUT_OF_RANGE (measured on UBEngine 1.1.10.0.b152:
-// 152 MiB accepted, 160,000,000 rejected), so large registries are split
-// into chunks of at most 128 MiB, mapped contiguously inside the reserved
-// registry VA. The direct-index arithmetic is unaffected: chunk c covers
+// Per-chunk shm size. The UBSE daemon accepts a shm size only when it is a
+// multiple of 2 MiB and rejects other sizes with UBS_ENGINE_ERR_OUT_OF_RANGE
+// (measured on UBEngine 1.1.10.0.b152; sizes up to 40 GB are accepted). An
+// earlier reading of 152 MiB as a maximum came from trying 152 MiB plus one
+// byte. Large registries are still split into chunks of 128 MiB, one chip
+// block each, mapped contiguously inside the reserved registry VA. The
+// direct-index arithmetic is unaffected: chunk c covers
 // ids [c*REGISTRY_CHUNK_ENTRIES, (c+1)*REGISTRY_CHUNK_ENTRIES) and sits
 // at REGISTRY_OFFSET + c*REGISTRY_CHUNK_BYTES.
 constexpr size_t REGISTRY_CHUNK_BYTES = 128ULL << 20;             // 128 MiB
