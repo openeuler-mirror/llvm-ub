@@ -2709,7 +2709,7 @@ public:
         char* data = iv_data_base();
         const uint64_t pieces = iv_pieces_per_object(e);
         for (uint32_t k = 0; k < e.nobjects; ++k) {
-            const std::string name = backend_.iv_object_name(slot, k);
+            const std::string name = backend_.iv_object_name(e.first_object + k);
             auto res = backend_.shm_attach_iv_blocks(name);
             if (is_err(res)) {
                 LOG_WARN("interleave: cannot attach " << name << " (allocation " << slot << ")");
@@ -2746,13 +2746,15 @@ public:
         return true;
     }
 
-    // Frees slot `slot`; with `unlink_objects` set, the objects are deleted.
-    void iv_release_locked(uint32_t slot, uint32_t nobjects, bool unlink_objects) {
-        if (unlink_objects) {
-            for (uint32_t k = 0; k < nobjects; ++k) {
-                backend_.iv_unlink(backend_.iv_object_name(slot, k));
-            }
+    // Deletes objects first_object .. first_object + count - 1.
+    void iv_unlink_objects(uint64_t first_object, uint32_t count) {
+        for (uint32_t k = 0; k < count; ++k) {
+            backend_.iv_unlink(backend_.iv_object_name(first_object + k));
         }
+    }
+
+    // Frees slot `slot`.
+    void iv_release_locked(uint32_t slot) {
         iv_mapped_[slot].store(false, std::memory_order_relaxed);
         iv_table_->entries[slot].state.store(IV_FREE, std::memory_order_release);
     }
@@ -2794,14 +2796,13 @@ public:
         const uint64_t pieces = (size + group - 1) / group;   // pieces per object
         const uint64_t range = pieces * group;
         const uint64_t object_size = pieces * piece_size;
-        const uint64_t offset = iv_table_->next_offset.fetch_add(range, std::memory_order_relaxed);
-        if (range > INTERLEAVE_DATA_VA_SIZE || offset > INTERLEAVE_DATA_VA_SIZE - range) {
-            LOG_WARN("malloc_interleaved: " << range << " bytes do not fit in the interleaved region");
-            iv_release_locked(slot, 0, false);
-            return nullptr;
-        }
+        // Object names come from a counter that never repeats, so a new
+        // allocation never meets objects of an earlier one that could not
+        // be deleted.
+        const uint64_t first_object = iv_table_->next_object_id.fetch_add(node_count);
 
         bool ok = true;
+        uint32_t created = 0;
         for (uint32_t k = 0; ok && k < node_count; ++k) {
             const uint32_t node = (nodes[k] == UINT32_MAX) ? backend_.my_node_index() : nodes[k];
             uint32_t provider_slot = 0;
@@ -2813,21 +2814,29 @@ public:
                     break;
                 }
             }
-            const std::string name = backend_.iv_object_name(slot, k);
+            const std::string name = backend_.iv_object_name(first_object + k);
             auto res = backend_.shm_try_create_iv(name, object_size, provider_slot);
-            if (is_err(res) && unwrap_err(res).kind == ErrorKind::ShmExists) {
-                backend_.iv_unlink(name);
-                res = backend_.shm_try_create_iv(name, object_size, provider_slot);
-            }
             if (is_err(res)) {
                 LOG_WARN("malloc_interleaved: cannot create " << name << " on node " << node);
                 ok = false;
                 break;
             }
             backend_.shm_close_iv(unwrap(res));
+            ++created;
         }
         if (!ok) {
-            iv_release_locked(slot, node_count, true);
+            iv_unlink_objects(first_object, created);
+            iv_release_locked(slot);
+            return nullptr;
+        }
+
+        // The range is taken only now, so that a failed allocation leaves
+        // the region untouched.
+        const uint64_t offset = iv_table_->next_offset.fetch_add(range, std::memory_order_relaxed);
+        if (range > INTERLEAVE_DATA_VA_SIZE || offset > INTERLEAVE_DATA_VA_SIZE - range) {
+            LOG_WARN("malloc_interleaved: " << range << " bytes do not fit in the interleaved region");
+            iv_unlink_objects(first_object, created);
+            iv_release_locked(slot);
             return nullptr;
         }
 
@@ -2837,13 +2846,15 @@ public:
         e.piece = static_cast<uint32_t>(piece_size);
         e.owner_rank = static_cast<uint32_t>(rank_);
         e.offset = offset;
+        e.first_object = first_object;
         if (cc_mode_enabled().load(std::memory_order_relaxed)) {
             cache_writeback_inner(&e, sizeof(e));
         }
         e.state.store(IV_READY, std::memory_order_release);
 
         if (!iv_map_entry_locked(slot)) {
-            iv_release_locked(slot, static_cast<uint32_t>(node_count), true);
+            iv_unlink_objects(first_object, created);
+            iv_release_locked(slot);
             return nullptr;
         }
         void* ptr = iv_data_base() + offset;
@@ -2889,6 +2900,7 @@ public:
         uint32_t expected = IV_READY;
         if (!e.state.compare_exchange_strong(expected, IV_DELETING)) return false;
         const uint32_t nobjects = e.nobjects;
+        const uint64_t first_object = e.first_object;
         const uint64_t offset = e.offset;
         const uint64_t size = e.size;
         unpublish(ptr);
@@ -2896,7 +2908,8 @@ public:
             ::mmap(iv_data_base() + offset, static_cast<size_t>(size), PROT_NONE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         }
-        iv_release_locked(slot, nobjects, true);
+        iv_unlink_objects(first_object, nobjects);
+        iv_release_locked(slot);
         return true;
     }
 

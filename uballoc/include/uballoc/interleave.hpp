@@ -33,13 +33,15 @@ struct InterleaveEntry {
     uint32_t piece;         // bytes; the backing node changes at every piece
     uint32_t owner_rank;
     uint64_t offset;        // from the start of the data area
+    uint64_t first_object;  // object k of the allocation is named iv<first_object + k>
 };
 
-static_assert(sizeof(InterleaveEntry) == 32, "InterleaveEntry must be 32 bytes");
+static_assert(sizeof(InterleaveEntry) == 40, "InterleaveEntry must be 40 bytes");
 
 struct InterleaveTable {
-    std::atomic<uint64_t> next_offset;
-    uint64_t reserved_[7];
+    std::atomic<uint64_t> next_offset;      // ranges are handed out from here
+    std::atomic<uint64_t> next_object_id;   // object names never repeat
+    uint64_t reserved_[6];
     InterleaveEntry entries[INTERLEAVE_MAX_ALLOCS];
 };
 

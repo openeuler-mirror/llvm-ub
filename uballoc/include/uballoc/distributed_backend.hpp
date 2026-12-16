@@ -2402,8 +2402,8 @@ public:
         return ShmProviderT::shm_ivtable_name(heap_id_);
     }
 
-    std::string iv_object_name(uint32_t slot, uint32_t k) const {
-        return ShmProviderT::shm_iv_name(heap_id_, slot, k);
+    std::string iv_object_name(uint64_t n) const {
+        return ShmProviderT::shm_iv_name(heap_id_, n);
     }
 
     // Creates object on the node with the given UBSE slot id (0 = this

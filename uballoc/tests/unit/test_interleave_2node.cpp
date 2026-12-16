@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <string>
 #include <unistd.h>
@@ -33,7 +34,19 @@ constexpr uint64_t ACK_OK = 0x49564F4BULL;      // "IVOK"
 constexpr uint64_t ACK_BAD = 0x49564241ULL;      // "IVBA"
 constexpr size_t MB = 1ULL << 20;
 constexpr size_t PIECE = 4 * MB;
-constexpr size_t SIZE = 16 * MB;
+
+// Range size: 16 MB, or IV_2N_SIZE_MB when set (for larger runs).
+size_t range_size() {
+    const char* env = std::getenv("IV_2N_SIZE_MB");
+    const size_t mb = env ? std::strtoull(env, nullptr, 10) : 16;
+    return mb < 16 ? 16 * MB : mb * MB;
+}
+
+double seconds_now() {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + 1e-9 * t.tv_nsec;
+}
 
 size_t readable_mappings(const void* ptr, size_t size) {
     const uintptr_t lo = reinterpret_cast<uintptr_t>(ptr);
@@ -108,13 +121,17 @@ int run_peer() {
         std::cout << "peer: the range was not published" << std::endl;
         return 1;
     }
+    double t0 = seconds_now();
     void* q = uballoc::map_interleaved(TID_RANGE);
+    std::cout << "peer: map_interleaved took " << seconds_now() - t0 << " s" << std::endl;
     if (!q) {
         std::cout << "peer: mapping the range failed" << std::endl;
         return 1;
     }
     const size_t maps = readable_mappings(q, info.size);
+    t0 = seconds_now();
     bool ok = check_pattern(q, info.size, 0);
+    std::cout << "peer: reading every page took " << seconds_now() - t0 << " s" << std::endl;
     std::cout << "peer: range at " << q << ", " << info.size / MB << " MB, " << maps << " mappings for "
               << info.size / PIECE << " pieces, data from the creator "
               << (ok ? "correct" : "WRONG") << std::endl;
@@ -144,6 +161,7 @@ int run_creator() {
     std::cout << "creator: rank " << uballoc::rank() << ", node " << me << std::endl;
 
     // The other node must have a live process; wait for it to join.
+    const size_t size = range_size();
     void* p = nullptr;
     uint32_t nodes[2] = {me, me};
     for (int attempt = 0; attempt < 150 && !p; ++attempt) {
@@ -151,7 +169,10 @@ int run_creator() {
             if (other == me) continue;
             nodes[0] = other;
             nodes[1] = me;
-            p = uballoc::malloc_interleaved(SIZE, 0, nodes, 2, PIECE);
+            double t0 = seconds_now();
+            p = uballoc::malloc_interleaved(size, 0, nodes, 2, PIECE);
+            if (p) std::cout << "creator: malloc_interleaved of " << size / MB << " MB took "
+                             << seconds_now() - t0 << " s" << std::endl;
         }
         if (!p) ::usleep(200000);
     }
@@ -159,16 +180,20 @@ int run_creator() {
         std::cout << "creator: no second node with a live process" << std::endl;
         return 1;
     }
-    std::cout << "creator: " << readable_mappings(p, SIZE) << " readable mappings for " << SIZE / PIECE
-              << " pieces before the first write" << std::endl;
-    dump_mappings(p, SIZE);
-    write_pattern(p, SIZE, 0);
-    if (uballoc::get_global_allocator().publish(p, SIZE, TID_RANGE) < 0) {
+    if (size <= 64 * MB) {
+        std::cout << "creator: " << readable_mappings(p, size) << " readable mappings for " << size / PIECE
+                  << " pieces before the first write" << std::endl;
+        dump_mappings(p, size);
+    }
+    double t0 = seconds_now();
+    write_pattern(p, size, 0);
+    std::cout << "creator: first write of every page took " << seconds_now() - t0 << " s" << std::endl;
+    if (uballoc::get_global_allocator().publish(p, size, TID_RANGE) < 0) {
         std::cout << "creator: publishing the range failed" << std::endl;
         return 1;
     }
     std::cout << "creator: range at " << p << " backed by nodes " << nodes[0] << " and " << nodes[1]
-              << ", " << readable_mappings(p, SIZE) << " mappings for " << SIZE / PIECE << " pieces"
+              << ", " << readable_mappings(p, size) << " mappings for " << size / PIECE << " pieces"
               << std::endl;
 
     auto ack = uballoc::lookup_by_type_blocking(TID_ACK, 60000);
@@ -176,9 +201,9 @@ int run_creator() {
     if (ack.owner_process >= 0 && ack.address) {
         peer_ok = std::memcmp(ack.address, &ACK_OK, sizeof(ACK_OK)) == 0;
     }
-    bool mine_ok = check_pattern(p, SIZE, 1000000);
+    bool mine_ok = check_pattern(p, size, 1000000);
     const bool freed = uballoc::free_interleaved(p);
-    const size_t left = readable_mappings(p, SIZE);
+    const size_t left = readable_mappings(p, size);
     std::cout << "creator: the peer found the data " << (peer_ok ? "correct" : "WRONG")
               << "; the second pattern from the peer is " << (mine_ok ? "correct" : "WRONG") << "; freed "
               << (freed ? "yes" : "no") << ", " << left << " mappings left" << std::endl;

@@ -246,13 +246,13 @@ struct UBShmProvider {
     }
 
     // Interleaved allocations (interleave.hpp): the table of allocations
-    // and object k of allocation <slot>.
+    // and object n.
     static std::string shm_ivtable_name(const std::string& heap_id) {
         return "ub-" + heap_id + "-ivtable";
     }
 
-    static std::string shm_iv_name(const std::string& heap_id, uint32_t slot, uint32_t k) {
-        return "ub-" + heap_id + "-iv" + std::to_string(slot) + "-" + std::to_string(k);
+    static std::string shm_iv_name(const std::string& heap_id, uint64_t n) {
+        return "ub-" + heap_id + "-iv" + std::to_string(n);
     }
 
     static Result<ShmHandle> shm_create(const std::string&name, size_t size, bool cc = false) {

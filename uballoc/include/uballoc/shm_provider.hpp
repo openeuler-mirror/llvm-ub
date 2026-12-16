@@ -427,16 +427,12 @@ struct PosixShmProvider {
         }
 
         // Interleaving: <heap>-ivtable (the table of interleaved
-        // allocations) and <heap>-iv<slot>-<k> (object k of allocation
-        // <slot>).
+        // allocations) and <heap>-iv<n> (object n).
         if (s == "ivtable") return true;
         if (s.compare(0, 2, "iv") == 0) {
             size_t d = 2;
             while (d < s.size() && s[d] >= '0' && s[d] <= '9') ++d;
-            if (d == 2 || d >= s.size() || s[d] != '-') return false;
-            const size_t k_start = ++d;
-            while (d < s.size() && s[d] >= '0' && s[d] <= '9') ++d;
-            return d > k_start && d == s.size();          // "iv<digits>-<digits>"
+            return d > 2 && d == s.size();                // "iv<digits>"
         }
 
         // p<rank>-<class>[-s<seg>]
@@ -505,8 +501,8 @@ struct PosixShmProvider {
         return "/" + heap_id + "-ivtable";
     }
 
-    static std::string shm_iv_name(const std::string& heap_id, uint32_t slot, uint32_t k) {
-        return "/" + heap_id + "-iv" + std::to_string(slot) + "-" + std::to_string(k);
+    static std::string shm_iv_name(const std::string& heap_id, uint64_t n) {
+        return "/" + heap_id + "-iv" + std::to_string(n);
     }
 
     // The object as block files for piecewise mapping (interleave.hpp): one
