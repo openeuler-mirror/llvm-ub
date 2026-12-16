@@ -30,6 +30,7 @@ Applicable scenarios: allocation, free, publish, discovery, and cross-node acces
 | Memory statistics & introspection | Query memory flow statistics via `return_stats()`: bytes requested from OS, bytes returned to OS, bytes allocated to app, bytes freed by app, and `fragmentation_ratio`. In ASYNC mode, the background thread auto-emits `[RECLAIM-STATS]` log every 30 scans. |
 | Defragmentation | `uballoc::usable_size(ptr)` returns the usable size of an allocation (for right-sizing to avoid unnecessary reallocs); `uballoc::defrag_hints(threshold)` returns live allocations in low-occupancy memory regions; the application performs malloc+memcpy+fixrefs+free for cooperative defragmentation. |
 | Node-targeted allocation | `uballoc::malloc_on(size, node_index, fallback)` allocates memory whose physical backing is a specific node — reusing this process's free capacity on that node, or provisioning a new segment on it via the UBSE provider API. `uballoc::node_index_local()` / `uballoc::node_index_of(ptr)` expose node identity. See [Node-Targeted Allocation](#node-targeted-allocation). |
+| Interleaved allocation | `uballoc::malloc_interleaved(size, type_id, nodes, node_count, piece_size)` allocates one range whose backing node changes every `piece_size` bytes, cycling through `nodes`; other processes map it with `map_interleaved(type_id)`. |
 | CRTP zero-overhead backend | The backend dispatches statically via CRTP — no virtual calls on the allocation hot path. ARMv8.1 LSE atomics are optional, compile-time toggleable. |
 | Crash recovery | Three optional mechanisms — detectable CAS, state logging, cache flushing — support post-crack scan-and-rebuild of allocator state. |
 | Dead-peer heartbeat detection | An independent background thread periodically increments a heartbeat counter in the process's bootstrap slot (default interval 5s). When a peer's counter stops advancing for longer than `UBALLOC_DEAD_PEER_TIMEOUT_MS` (default 30s), it is declared dead: its borrowed segments are force-released, and `wait_for_unreferenced` no longer hangs forever. Disable via `UBALLOC_HEARTBEAT_ENABLED=0`. See [Dead-Peer Heartbeat Detection](#dead-peer-heartbeat-detection). |
@@ -1628,6 +1629,43 @@ Cache behavior is **location-based**: processes on the backing node access the m
 
 `tests/unit/test_malloc_on.cpp` — automated POSIX subset plus a two-node UBSE manual recipe (`UBALLOC_ROLE=P0|P1`).
 
+---
+
+## Interleaved Allocation
+
+### Overview
+
+`malloc_interleaved` allocates one contiguous range of virtual memory whose physical backing changes from piece to piece: the first `piece_size` bytes are backed by the first listed node, the next by the second, and so on, cycling through the list. Every process maps the pieces of an allocation at the same addresses.
+
+```cpp
+void* malloc_interleaved(size_t size, uint32_t type_id,
+                         const uint32_t* nodes, size_t node_count,
+                         size_t piece_size = 0);
+void* map_interleaved(uint32_t type_id);     // maps the range in this process
+void* map_interleaved(const void* ptr);
+bool  free_interleaved(void* ptr);
+```
+
+C API: `uballoc_malloc_interleaved(size, type_id, nodes, node_count, piece_size)`, `uballoc_map_interleaved(type_id)`, `uballoc_free_interleaved(ptr)`.
+
+### Rules
+
+- `nodes` holds logical node indices as for `malloc_on`; `(uint32_t)-1` means the node of the calling process. Every listed node needs a live process when the call is made, otherwise `NULL` is returned.
+- The range is a multiple of `node_count × piece_size` and at least `size` bytes. `piece_size` 0 selects 4 MiB; other values must be multiples of the page size and at most 128 MiB.
+- Each node provides `range / node_count` bytes as one shared-memory object. The range is covered by mapping pieces of these objects (`interleave.hpp`).
+- With a type id other than 0 the range is published as by `malloc(size, type_id)`. Other processes call `map_interleaved(type_id)` and obtain the same address. As with `malloc(size, type_id)`, the range is published before the caller has initialized it.
+- `free_interleaved` unpublishes the range, removes its pieces from the calling process and deletes the objects. Call it after every other process has stopped using the range; objects still in use elsewhere are deleted when the heap is cleaned up.
+- The interleaved region holds 256 GB and 1,024 allocations at a time. A freed range is not reused while the heap exists.
+
+### Limits of this version
+
+- Validated in load/store mode only; cacheable mode is untested.
+- Every process that uses a range maps all of its pieces: an 80 GB range with 4 MiB pieces is 20,480 mappings, about 0.1 s on node3.
+- When a node fails, the pieces it backs are lost; there is no recovery.
+
+### Tests
+
+`tests/unit/test_interleave.cpp` runs on one node. `tests/unit/test_interleave_2node.cpp` runs on two nodes as part of `scripts/run_examples.sh` (`interleave_two_node`).
 ---
 
 ## Cache Coherence

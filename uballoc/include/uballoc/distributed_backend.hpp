@@ -2349,8 +2349,8 @@ public:
     }
 
     // Published registry shm helpers (million_type_id_registry.md §2.3).
-    // Chunk 0 keeps the legacy single-shm name; chunks 1..N (large
-    // registries split at the daemon's ~160 MB shm cap) get a -N suffix.
+    // Chunk 0 keeps the legacy single-shm name; chunks 1..N (registries
+    // larger than one chip block) get a -N suffix.
     std::string registry_shm_name(size_t chunk = 0) const {
         auto base = ShmProviderT::shm_registry_name(heap_id_);
         return chunk == 0 ? base : base + "-" + std::to_string(chunk);
@@ -2394,6 +2394,45 @@ public:
     // leaks across runs. The caller MUST munmap + close_fd the registry first
     // (UBSE shm_detach_by_name returns 1005 if an active mmap/fd remains).
     void registry_unlink(const std::string& name) {
+        ShmProviderT::shm_unlink(name);
+    }
+
+    // Interleaved allocations (interleave.hpp).
+    std::string iv_table_name() const {
+        return ShmProviderT::shm_ivtable_name(heap_id_);
+    }
+
+    std::string iv_object_name(uint32_t slot, uint32_t k) const {
+        return ShmProviderT::shm_iv_name(heap_id_, slot, k);
+    }
+
+    // Creates object on the node with the given UBSE slot id (0 = this
+    // node), like a registry chunk.
+    Result<ShmHandle> shm_try_create_iv(const std::string& name, size_t size,
+                                        uint32_t provider_slot_id) {
+        return ShmProviderT::shm_try_create_on(name, round_up_shm_size(size), provider_slot_id,
+                                               config_.cc_default_);
+    }
+
+    Result<ShmHandle> shm_attach_iv(const std::string& name) {
+        return ShmProviderT::shm_attach(name, config_.cc_default_);
+    }
+
+    auto shm_attach_iv_blocks(const std::string& name) {
+        return ShmProviderT::shm_attach_blocks(name, config_.cc_default_);
+    }
+
+    void shm_close_iv(ShmHandle handle) {
+        ShmProviderT::shm_close_fd(handle);
+    }
+
+    template <typename Blocks>
+    void shm_close_blocks(Blocks& blocks) {
+        for (int fd : blocks.fds) ::close(fd);
+        blocks.fds.clear();
+    }
+
+    void iv_unlink(const std::string& name) {
         ShmProviderT::shm_unlink(name);
     }
     // Used by detach_all_regions, error paths in attach/create, and the

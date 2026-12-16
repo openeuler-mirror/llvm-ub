@@ -1,6 +1,6 @@
 # Multi-node tests: built but NOT registered as ctest (require multi-node setup).
 set(UBALLOC_MULTINODE_TEST_TARGETS
-    test_ar29_colocation)
+    test_ar29_colocation test_interleave_2node)
 
 set(UBALLOC_UNIT_TEST_TARGETS
     test_issue1 test_issue2 test_issue4 test_issue5 test_issue6 test_issue7
@@ -38,6 +38,7 @@ set(UBALLOC_UNIT_TEST_TARGETS
     test_grow_2gb
     test_ar29_multi_proc_colocation
     test_interleave_layout
+    test_interleave
     test_thread_limit)
 
 foreach(_target ${UBALLOC_UNIT_TEST_TARGETS} ${UBALLOC_MULTINODE_TEST_TARGETS})

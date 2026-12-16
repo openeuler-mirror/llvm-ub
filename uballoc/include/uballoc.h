@@ -96,6 +96,42 @@ uint32_t uballoc_node_index_local(void);
 uint32_t uballoc_node_index_of(const void *pointer);
 
 /**
+ * Interleaved allocation: one range of virtual memory whose backing node
+ * changes every `piece_size` bytes, cycling through `nodes` (an array of
+ * `node_count` logical node indices as for uballoc_malloc_on; the value
+ * (uint32_t)-1 means this process's node). Every process maps the pieces of
+ * an allocation at the same addresses.
+ *
+ * The range is a multiple of node_count x piece_size and at least `size`
+ * bytes. `piece_size` 0 selects 4 MiB. Each node provides range_size /
+ * node_count bytes of memory.
+ *
+ * When `type_id` is not 0, the range is published under it; other processes
+ * obtain it with uballoc_map_interleaved(). The pointer is published before
+ * the caller can initialize the memory; see uballoc_malloc_published().
+ *
+ * Returns the address of the range, or NULL when a node has no live
+ * process, cannot provide the memory, or the interleaved region is full.
+ */
+void *uballoc_malloc_interleaved(size_t size, uint32_t type_id,
+                                 const uint32_t *nodes, size_t node_count,
+                                 size_t piece_size);
+
+/**
+ * Map in this process the interleaved allocation published under `type_id`
+ * by another process. Returns its address, or NULL when nothing is
+ * published under `type_id` or the pieces cannot be mapped.
+ */
+void *uballoc_map_interleaved(uint32_t type_id);
+
+/**
+ * Delete an interleaved allocation: unpublish it, remove its pieces from
+ * this process and delete the memory objects. Every other process must
+ * have stopped using the range first. Returns true on success.
+ */
+bool uballoc_free_interleaved(void *pointer);
+
+/**
  * Application-managed cache maintenance — writer side.
  *
  * Cleans cache lines covering [pointer, pointer+len) to the Point of

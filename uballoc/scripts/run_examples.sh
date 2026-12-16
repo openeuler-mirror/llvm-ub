@@ -553,6 +553,63 @@ if [ -n "$REMOTE_HOST3" ]; then
     run_ar29_multinode_test "ar29_four_node (8+8+8+8)"  "ar29_4n"  8 8 8 8  "$REMOTE_HOST" "$REMOTE_HOST2" "$REMOTE_HOST3"
 fi
 
+# Interleaved allocation over two nodes (interleave.hpp). The peer on the
+# remote node joins first, so that the local process finds a live process on
+# the other node; it then creates a range backed alternately by the two
+# nodes. Requires the test_interleave_2node binary.
+
+run_interleave_two_node_test() {
+    local name="interleave_two_node (4 MB pieces)"
+    local heap_id="iv_2n"
+    separator
+    echo "[$name] starting..."
+    cleanup "$heap_id"
+
+    local coherence_arg=""
+    if [ -n "${UBALLOC_COHERENCE:-}" ]; then
+        coherence_arg="UBALLOC_COHERENCE=$UBALLOC_COHERENCE "
+    fi
+
+    local test_bin="$BUILD_DIR/tests/unit/test_interleave_2node"
+    local remote_test_bin="${test_bin/$BUILD_DIR/$REMOTE_BUILD_DIR}"
+
+    if [ ! -f "$test_bin" ]; then
+        echo "[$name] SKIP: $test_bin not found"
+        SKIP=$((SKIP + 1))
+        SKIPPED_EXAMPLES="$SKIPPED_EXAMPLES $name"
+        return 0
+    fi
+
+    scp "${SSH_COMMON_OPTS[@]}" -q "$test_bin" "$REMOTE_HOST:$remote_test_bin" 2>/dev/null
+
+    timeout 240 "${SSH_CMD[@]}" \
+        "${coherence_arg}UBALLOC_HEAP_ID=$heap_id UBALLOC_LOG_LEVEL=error LD_LIBRARY_PATH='$REMOTE_BUILD_DIR' '$remote_test_bin' peer" \
+        > /tmp/iv2n_peer.log 2>&1 &
+    local peer_pid=$!
+    sleep 10
+
+    timeout 200 env UBALLOC_HEAP_ID="$heap_id" UBALLOC_LOG_LEVEL=error \
+        ${UBALLOC_COHERENCE:+UBALLOC_COHERENCE="$UBALLOC_COHERENCE"} \
+        LD_LIBRARY_PATH="$BUILD_DIR" "$test_bin" creator > /tmp/iv2n_creator.log 2>&1
+    local creator_rc=$?
+
+    wait $peer_pid 2>/dev/null
+    local peer_rc=$?
+
+    cat /tmp/iv2n_creator.log /tmp/iv2n_peer.log 2>/dev/null | grep -v Authorized | grep -v '^\[I\]' | sed 's/^/  /'
+    if [ $creator_rc -eq 0 ] && [ $peer_rc -eq 0 ]; then
+        echo "[$name] PASS"
+        PASS=$((PASS + 1))
+    else
+        echo "[$name] FAIL (creator exit=$creator_rc, peer exit=$peer_rc)"
+        FAIL=$((FAIL + 1))
+        FAILED_EXAMPLES="$FAILED_EXAMPLES $name"
+    fi
+    cleanup_with_retry "$heap_id" 3 10
+}
+
+run_interleave_two_node_test
+
 # ─── Final cluster-wide cleanup ───
 # Multi-node test processes exit via _exit (no finalize), so UBSE auto-cleanup
 # releases borrows asynchronously. If the per-test cleanup_with_retry didn't
@@ -574,6 +631,7 @@ if [ -n "$REMOTE_HOST3" ]; then
 fi
 # ar29_2n always runs; sweep last as a catch-all.
 cleanup_with_retry "ar29_2n" 2 5
+cleanup_with_retry "iv_2n" 2 5
 
 # ─── Summary ───
 separator

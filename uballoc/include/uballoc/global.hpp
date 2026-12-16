@@ -22,6 +22,7 @@
 #include "shared_layout.hpp"
 #include "distributed_backend.hpp"
 #include "published.hpp"
+#include "interleave.hpp"
 #include "fault_handler.hpp"
 #include "uffd_handler.hpp"
 #include "reclaim_mode.hpp"
@@ -77,8 +78,8 @@ private:
 
     // Million-type-id published registry (million_type_id_registry.md).
     // Single shared direct-indexed array, split into at most
-    // REGISTRY_MAX_CHUNKS shims (the UBSE daemon caps shm size at
-    // ~160 MB) mapped contiguously in the reserved registry VA.
+    // REGISTRY_MAX_CHUNKS shims of one chip block each, mapped
+    // contiguously in the reserved registry VA.
     struct RegistryChunk {
         void* mapping = nullptr;
         size_t bytes = 0;  // mapped (rounded) size
@@ -88,6 +89,14 @@ private:
     uint64_t registry_max_type_id_ = 0;
     uint32_t registry_chunk_count_ = 0;
     RegistryChunk registry_chunks_[REGISTRY_MAX_CHUNKS];
+
+    // Interleaved allocations (interleave.hpp): the table of allocations
+    // and, per allocation, whether this process has mapped its pieces.
+    std::mutex iv_mutex_;
+    InterleaveTable* iv_table_ = nullptr;
+    size_t iv_table_bytes_ = 0;
+    typename BackendT::ShmHandle iv_table_handle_ = BackendT::INVALID_HANDLE;
+    std::array<std::atomic<bool>, INTERLEAVE_MAX_ALLOCS> iv_mapped_{};
 
     std::unique_ptr<ReclaimThread> reclaim_thread_;
     pid_t reclaim_creator_pid_ = 0;
@@ -2428,9 +2437,7 @@ public:
         }
         registry_max_type_id_ = cap;
 
-        // Split into chunks: the daemon caps shm size at ~160 MB
-        // (UBS_ENGINE_ERR_OUT_OF_RANGE above that), so a 10M-entry
-        // registry (160 MB) needs 2 x 128 MiB chunks. Chunks are mapped
+        // Split into chunks of one chip block each (128 MiB), mapped
         // contiguously at REGISTRY_OFFSET so the flat direct-index
         // arithmetic in publish/lookup is unchanged.
         const size_t entry_bytes =
@@ -2612,6 +2619,285 @@ public:
         registry_entries_ = nullptr;
         registry_max_type_id_ = 0;
         registry_chunk_count_ = 0;
+        cleanup_interleave_table();
+    }
+
+    void cleanup_interleave_table() {
+        if (iv_table_) {
+            ::munmap(iv_table_, iv_table_bytes_);
+            iv_table_ = nullptr;
+            iv_table_bytes_ = 0;
+        }
+        if (iv_table_handle_ != BackendT::INVALID_HANDLE) {
+            backend_.shm_close_iv(iv_table_handle_);
+            iv_table_handle_ = BackendT::INVALID_HANDLE;
+        }
+        for (auto& m : iv_mapped_) m.store(false, std::memory_order_relaxed);
+    }
+
+    // ---- Interleaved allocations (interleave.hpp) --------------------------
+    // The caller holds iv_mutex_.
+
+    char* iv_data_base() const {
+        return reinterpret_cast<char*>(backend_.va_base_ + INTERLEAVE_OFFSET + INTERLEAVE_TABLE_VA);
+    }
+
+    // Maps the table in this process. With `create` set, the table is
+    // created when no process has created it yet.
+    bool ensure_interleave_table_locked(bool create) {
+        if (iv_table_) return true;
+        if (!backend_.va_base_) return false;
+
+        using Handle = typename BackendT::ShmHandle;
+        const std::string name = backend_.iv_table_name();
+        const size_t bytes = BackendT::round_up_shm_size(sizeof(InterleaveTable));
+        Result<Handle> res = Error(ErrorKind::Shm, "not attempted");
+        bool fresh = false;
+        if (create) {
+            res = backend_.shm_try_create_iv(name, bytes, 0);
+            if (is_err(res) && unwrap_err(res).kind != ErrorKind::ShmExists) {
+                LOG_WARN("interleave: cannot create the table " << name);
+                return false;
+            }
+            fresh = !is_err(res);
+        }
+        if (!fresh) {
+            res = backend_.shm_attach_iv(name);
+            if (is_err(res)) {
+                LOG_WARN("interleave: table " << name << " not found");
+                return false;
+            }
+        }
+        Handle handle = unwrap(res);
+        void* mapped = ::mmap(reinterpret_cast<void*>(backend_.va_base_ + INTERLEAVE_OFFSET), bytes,
+                              PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                              BackendT::ShmProvider::shm_handle_fd(handle), 0);
+        if (mapped == MAP_FAILED) {
+            LOG_WARN("interleave: mmap of the table failed, errno=" << errno);
+            backend_.shm_close_iv(handle);
+            return false;
+        }
+        iv_table_ = static_cast<InterleaveTable*>(mapped);
+        iv_table_bytes_ = bytes;
+        iv_table_handle_ = handle;
+        if (fresh) std::memset(mapped, 0, sizeof(InterleaveTable));
+        return true;
+    }
+
+    // Index of the ready allocation that holds `ptr`, or INTERLEAVE_MAX_ALLOCS.
+    uint32_t iv_find_locked(const void* ptr) {
+        const uint64_t x = static_cast<uint64_t>(
+            reinterpret_cast<const char*>(ptr) - iv_data_base());
+        for (uint32_t s = 0; s < INTERLEAVE_MAX_ALLOCS; ++s) {
+            InterleaveEntry& e = iv_table_->entries[s];
+            if (e.state.load(std::memory_order_acquire) != IV_READY) continue;
+            if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+                cache_invalidate_inner(&e, sizeof(e));
+            }
+            if (x >= e.offset && x - e.offset < e.size) return s;
+        }
+        return INTERLEAVE_MAX_ALLOCS;
+    }
+
+    // Maps every piece of the allocation at its address in this process.
+    bool iv_map_entry_locked(uint32_t slot) {
+        if (iv_mapped_[slot].load(std::memory_order_acquire)) return true;
+        InterleaveEntry& e = iv_table_->entries[slot];
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_invalidate_inner(&e, sizeof(e));
+        }
+        char* data = iv_data_base();
+        const uint64_t pieces = iv_pieces_per_object(e);
+        for (uint32_t k = 0; k < e.nobjects; ++k) {
+            const std::string name = backend_.iv_object_name(slot, k);
+            auto res = backend_.shm_attach_iv_blocks(name);
+            if (is_err(res)) {
+                LOG_WARN("interleave: cannot attach " << name << " (allocation " << slot << ")");
+                return false;
+            }
+            auto blocks = unwrap(res);
+            if (blocks.block_size < e.piece || blocks.block_size % e.piece != 0) {
+                LOG_WARN("interleave: " << name << " has blocks of " << blocks.block_size
+                         << " bytes, which do not hold pieces of " << e.piece << " bytes");
+                backend_.shm_close_blocks(blocks);
+                return false;
+            }
+            const uint64_t pieces_per_block = blocks.block_size / e.piece;
+            bool ok = true;
+            for (size_t b = 0; ok && b < blocks.fds.size(); ++b) {
+                for (uint64_t j = 0; j < pieces_per_block; ++j) {
+                    const uint64_t q = b * pieces_per_block + j;
+                    if (q >= pieces) break;
+                    void* va = iv_piece_address(data, e, q, k);
+                    void* p = ::mmap(va, e.piece, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                                     blocks.fds[b], j * static_cast<off_t>(e.piece));
+                    if (p == MAP_FAILED) {
+                        LOG_WARN("interleave: mmap of a piece of " << name << " failed: "
+                                 << strerror(errno));
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            backend_.shm_close_blocks(blocks);
+            if (!ok) return false;
+        }
+        iv_mapped_[slot].store(true, std::memory_order_release);
+        return true;
+    }
+
+    // Frees slot `slot`; with `unlink_objects` set, the objects are deleted.
+    void iv_release_locked(uint32_t slot, uint32_t nobjects, bool unlink_objects) {
+        if (unlink_objects) {
+            for (uint32_t k = 0; k < nobjects; ++k) {
+                backend_.iv_unlink(backend_.iv_object_name(slot, k));
+            }
+        }
+        iv_mapped_[slot].store(false, std::memory_order_relaxed);
+        iv_table_->entries[slot].state.store(IV_FREE, std::memory_order_release);
+    }
+
+    // Allocates `size` bytes in the interleaved region, backed alternately
+    // by the listed nodes piece by piece (interleave.hpp). A node is a
+    // logical node index as for malloc_on, or UINT32_MAX for this node.
+    // `piece_size` 0 selects INTERLEAVE_DEFAULT_PIECE. The range is a
+    // multiple of node_count x piece_size and at least `size`. Returns
+    // nullptr when the nodes cannot provide the memory.
+    void* malloc_interleaved(size_t size, uint32_t type_id, const uint32_t* nodes,
+                             size_t node_count, size_t piece_size = 0) {
+        init();
+        if (!initialized_ || !nodes || node_count == 0 || size == 0 || node_count > 64) return nullptr;
+        if (piece_size == 0) piece_size = INTERLEAVE_DEFAULT_PIECE;
+        if (piece_size < SIZE_PAGE || piece_size % SIZE_PAGE != 0 ||
+            piece_size > SEGMENT_VA_SIZE) {
+            LOG_WARN("malloc_interleaved: piece size must be a page multiple of at most "
+                     << SEGMENT_VA_SIZE << " bytes");
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> guard(iv_mutex_);
+        if (!ensure_interleave_table_locked(true)) return nullptr;
+
+        uint32_t slot = INTERLEAVE_MAX_ALLOCS;
+        for (uint32_t s = 0; s < INTERLEAVE_MAX_ALLOCS; ++s) {
+            uint32_t expected = IV_FREE;
+            if (iv_table_->entries[s].state.compare_exchange_strong(expected, IV_BUILDING)) {
+                slot = s;
+                break;
+            }
+        }
+        if (slot == INTERLEAVE_MAX_ALLOCS) {
+            LOG_WARN("malloc_interleaved: the table of interleaved allocations is full");
+            return nullptr;
+        }
+
+        const uint64_t group = static_cast<uint64_t>(node_count) * piece_size;
+        const uint64_t pieces = (size + group - 1) / group;   // pieces per object
+        const uint64_t range = pieces * group;
+        const uint64_t object_size = pieces * piece_size;
+        const uint64_t offset = iv_table_->next_offset.fetch_add(range, std::memory_order_relaxed);
+        if (range > INTERLEAVE_DATA_VA_SIZE || offset > INTERLEAVE_DATA_VA_SIZE - range) {
+            LOG_WARN("malloc_interleaved: " << range << " bytes do not fit in the interleaved region");
+            iv_release_locked(slot, 0, false);
+            return nullptr;
+        }
+
+        bool ok = true;
+        for (uint32_t k = 0; ok && k < node_count; ++k) {
+            const uint32_t node = (nodes[k] == UINT32_MAX) ? backend_.my_node_index() : nodes[k];
+            uint32_t provider_slot = 0;
+            if (node != backend_.my_node_index()) {
+                provider_slot = backend_.node_slot_id_of(node);
+                if (provider_slot == 0) {
+                    LOG_WARN("malloc_interleaved: no live rank on node " << node);
+                    ok = false;
+                    break;
+                }
+            }
+            const std::string name = backend_.iv_object_name(slot, k);
+            auto res = backend_.shm_try_create_iv(name, object_size, provider_slot);
+            if (is_err(res) && unwrap_err(res).kind == ErrorKind::ShmExists) {
+                backend_.iv_unlink(name);
+                res = backend_.shm_try_create_iv(name, object_size, provider_slot);
+            }
+            if (is_err(res)) {
+                LOG_WARN("malloc_interleaved: cannot create " << name << " on node " << node);
+                ok = false;
+                break;
+            }
+            backend_.shm_close_iv(unwrap(res));
+        }
+        if (!ok) {
+            iv_release_locked(slot, node_count, true);
+            return nullptr;
+        }
+
+        InterleaveEntry& e = iv_table_->entries[slot];
+        e.nobjects = static_cast<uint32_t>(node_count);
+        e.size = range;
+        e.piece = static_cast<uint32_t>(piece_size);
+        e.owner_rank = static_cast<uint32_t>(rank_);
+        e.offset = offset;
+        if (cc_mode_enabled().load(std::memory_order_relaxed)) {
+            cache_writeback_inner(&e, sizeof(e));
+        }
+        e.state.store(IV_READY, std::memory_order_release);
+
+        if (!iv_map_entry_locked(slot)) {
+            iv_release_locked(slot, static_cast<uint32_t>(node_count), true);
+            return nullptr;
+        }
+        void* ptr = iv_data_base() + offset;
+        if (type_id != 0 && publish(ptr, static_cast<size_t>(range), type_id) < 0) {
+            LOG_WARN("malloc_interleaved: publishing type id " << type_id << " failed");
+        }
+        return ptr;
+    }
+
+    // Maps the interleaved allocation published under `type_id` in this
+    // process and returns its address; nullptr when it is not found or
+    // cannot be mapped.
+    void* map_interleaved(uint32_t type_id) {
+        init();
+        if (!initialized_) return nullptr;
+        PublishedInfo info = lookup_by_type(type_id);
+        if (info.owner_process < 0 || !info.address) return nullptr;
+        return map_interleaved(info.address);
+    }
+
+    // Maps the interleaved allocation that holds `ptr` in this process.
+    void* map_interleaved(const void* ptr) {
+        init();
+        if (!initialized_ || !ptr) return nullptr;
+        std::lock_guard<std::mutex> guard(iv_mutex_);
+        if (!ensure_interleave_table_locked(false)) return nullptr;
+        const uint32_t slot = iv_find_locked(ptr);
+        if (slot == INTERLEAVE_MAX_ALLOCS || !iv_map_entry_locked(slot)) return nullptr;
+        return const_cast<void*>(ptr);
+    }
+
+    // Deletes an interleaved allocation: unpublishes it, removes its pieces
+    // from this process and deletes its objects. Other processes must have
+    // stopped using the range; the objects stay until they have.
+    bool free_interleaved(void* ptr) {
+        init();
+        if (!initialized_ || !ptr) return false;
+        std::lock_guard<std::mutex> guard(iv_mutex_);
+        if (!iv_table_) return false;
+        const uint32_t slot = iv_find_locked(ptr);
+        if (slot == INTERLEAVE_MAX_ALLOCS) return false;
+        InterleaveEntry& e = iv_table_->entries[slot];
+        uint32_t expected = IV_READY;
+        if (!e.state.compare_exchange_strong(expected, IV_DELETING)) return false;
+        const uint32_t nobjects = e.nobjects;
+        const uint64_t offset = e.offset;
+        const uint64_t size = e.size;
+        unpublish(ptr);
+        if (iv_mapped_[slot].load(std::memory_order_relaxed)) {
+            ::mmap(iv_data_base() + offset, static_cast<size_t>(size), PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        }
+        iv_release_locked(slot, nobjects, true);
+        return true;
     }
 
     int publish(void* ptr, size_t size, uint32_t type_id) {
@@ -3006,6 +3292,23 @@ inline void* malloc(size_t size, uint32_t type_id) {
 
 inline void* malloc_on(size_t size, uint32_t node_index, NodeFallback fallback) {
     return get_global_allocator().malloc_on(size, node_index, fallback);
+}
+
+inline void* malloc_interleaved(size_t size, uint32_t type_id, const uint32_t* nodes,
+                                size_t node_count, size_t piece_size = 0) {
+    return get_global_allocator().malloc_interleaved(size, type_id, nodes, node_count, piece_size);
+}
+
+inline void* map_interleaved(uint32_t type_id) {
+    return get_global_allocator().map_interleaved(type_id);
+}
+
+inline void* map_interleaved(const void* ptr) {
+    return get_global_allocator().map_interleaved(ptr);
+}
+
+inline bool free_interleaved(void* ptr) {
+    return get_global_allocator().free_interleaved(ptr);
 }
 
 inline uint32_t node_index_local() {

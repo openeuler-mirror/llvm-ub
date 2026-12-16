@@ -30,6 +30,7 @@ uballoc是专为aarch64架构、Linux操作系统下多进程多节点分布式�
 | 内存统计与内省 | 通过`return_stats()`查询内存流转统计：从OS申请字节数、归还OS字节数、分配给应用字节数、应用释放字节数，以及碎片率`fragmentation_ratio`。ASYNC模式下后台线程每30轮扫描自动输出`[RECLAIM-STATS]`日志。 |
 | 碎片整理 | `uballoc::usable_size(ptr)`返回分配的可用大小（可用于right-sizing避免不必要realloc）；`uballoc::defrag_hints(threshold)`返回低占用率内存区域中的活跃分配列表，应用执行malloc+memcpy+fixrefs+free完成协作式碎片整理。 |
 | 节点定向分配 | `uballoc::malloc_on(size, node_index, fallback)`分配物理上位于指定节点的内存——优先复用本进程在该节点的空闲容量，否则通过UBSE provider API在该节点上新供段。`uballoc::node_index_local()`/`uballoc::node_index_of(ptr)`提供节点身份查询。详见[节点定向分配](#节点定向分配)。 |
+| 交错分配 | `uballoc::malloc_interleaved(size, type_id, nodes, node_count, piece_size)`分配一段连续区间，其背书节点每 `piece_size` 字节在`nodes`中轮换一次；其他进程用`map_interleaved(type_id)`映射。 |
 | CRTP零开销后端 | 后端通过CRTP静态分派，分配热路径无虚函数调用；可选ARMv8.1 LSE原子指令，编译期开关。 |
 | 崩溃恢复 | 可检测CAS、状态日志、缓存刷写三档可选机制，支持崩溃后扫描重建分配器状态。 |
 | 死节点心跳检测 | 每进程由独立后台线程周期递增心跳计数器至 bootstrap 槽位（默认间隔 5s）。peer 的计数器停止推进超过 `UBALLOC_DEAD_PEER_TIMEOUT_MS`（默认 30s）时，判定为死亡：自动强制释放其借用段，`wait_for_unreferenced` 不再永久挂起。可通过 `UBALLOC_HEARTBEAT_ENABLED=0` 关闭。详见[死节点心跳检测](#死节点心跳检测)。 |
@@ -1623,6 +1624,43 @@ C API：`uballoc_malloc_on(size, node_index, uballoc_node_fallback_t)`、`uballo
 
 `tests/unit/test_malloc_on.cpp` —— POSIX 自动化子集 + 双节点 UBSE 手工用例（`UBALLOC_ROLE=P0|P1`）。
 
+---
+
+## 交错分配
+
+### 功能说明
+
+`malloc_interleaved` 分配一段连续的虚拟内存，其物理背书逐块轮换：前 `piece_size` 字节由列表中的第一个节点背书，接下来一块由第二个节点背书，依此循环。所有进程把同一次分配的各个块映射到相同的地址。
+
+```cpp
+void* malloc_interleaved(size_t size, uint32_t type_id,
+                         const uint32_t* nodes, size_t node_count,
+                         size_t piece_size = 0);
+void* map_interleaved(uint32_t type_id);     // 在本进程映射该区间
+void* map_interleaved(const void* ptr);
+bool  free_interleaved(void* ptr);
+```
+
+C API：`uballoc_malloc_interleaved(size, type_id, nodes, node_count, piece_size)`、`uballoc_map_interleaved(type_id)`、`uballoc_free_interleaved(ptr)`。
+
+### 规则
+
+- `nodes` 为逻辑节点索引，含义同 `malloc_on`；`(uint32_t)-1` 表示调用进程所在节点。调用时列表中的每个节点都必须有存活进程，否则返回 `NULL`。
+- 区间大小是 `node_count × piece_size` 的整数倍且不小于 `size`。`piece_size` 为 0 时取 4 MiB；其他取值须为页大小的整数倍且不超过 128 MiB。
+- 每个节点以一个共享内存对象提供 `区间大小 / node_count` 字节；区间由这些对象的分块映射拼成（`interleave.hpp`）。
+- `type_id` 非 0 时，区间按 `malloc(size, type_id)` 的方式发布。其他进程调用 `map_interleaved(type_id)` 得到相同的地址。与 `malloc(size, type_id)` 一样，区间在调用方初始化之前即已发布。
+- `free_interleaved` 取消发布、从调用进程移除各分块并删除对象。应在其他进程都停止使用该区间之后调用；仍被其他进程使用的对象在清理 heap 时删除。
+- 交错区共 256 GB，同时最多 1,024 次分配。heap 存续期间，已释放的区间不会被复用。
+
+### 本版本的局限
+
+- 仅在 load/store 模式下验证；可缓存模式未测试。
+- 每个使用该区间的进程都要映射全部分块：80 GB、4 MiB 分块共 20,480 个映射，在 node3 上约需 0.1 s。
+- 节点故障时，由该节点背书的分块随之丢失，没有恢复机制。
+
+### 测试
+
+`tests/unit/test_interleave.cpp` 在单节点运行。`tests/unit/test_interleave_2node.cpp` 由 `scripts/run_examples.sh` 在两个节点上运行（`interleave_two_node`）。
 ---
 
 ## 缓存一致性

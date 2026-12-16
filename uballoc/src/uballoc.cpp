@@ -32,6 +32,21 @@ uint32_t uballoc_node_index_of(const void *pointer) {
     return uballoc::get_global_allocator().node_index_of(pointer);
 }
 
+void *uballoc_malloc_interleaved(size_t size, uint32_t type_id,
+                                 const uint32_t *nodes, size_t node_count,
+                                 size_t piece_size) {
+    return uballoc::get_global_allocator().malloc_interleaved(
+        size, type_id, nodes, node_count, piece_size);
+}
+
+void *uballoc_map_interleaved(uint32_t type_id) {
+    return uballoc::get_global_allocator().map_interleaved(type_id);
+}
+
+bool uballoc_free_interleaved(void *pointer) {
+    return uballoc::get_global_allocator().free_interleaved(pointer);
+}
+
 bool uballoc_cache_writeback(void *pointer, size_t len) {
     return uballoc::get_global_allocator().cache_writeback(pointer, len);
 }

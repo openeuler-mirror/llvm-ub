@@ -426,6 +426,19 @@ struct PosixShmProvider {
             return i == s.size();                       // "registry-<digits>"
         }
 
+        // Interleaving: <heap>-ivtable (the table of interleaved
+        // allocations) and <heap>-iv<slot>-<k> (object k of allocation
+        // <slot>).
+        if (s == "ivtable") return true;
+        if (s.compare(0, 2, "iv") == 0) {
+            size_t d = 2;
+            while (d < s.size() && s[d] >= '0' && s[d] <= '9') ++d;
+            if (d == 2 || d >= s.size() || s[d] != '-') return false;
+            const size_t k_start = ++d;
+            while (d < s.size() && s[d] >= '0' && s[d] <= '9') ++d;
+            return d > k_start && d == s.size();          // "iv<digits>-<digits>"
+        }
+
         // p<rank>-<class>[-s<seg>]
         size_t i = 0;
         if (s[i] != 'p') return false;
@@ -483,6 +496,38 @@ struct PosixShmProvider {
     // <heap>-registry grammar accepted by heap_shm_is_valid_name().
     static std::string shm_registry_name(const std::string& heap_id) {
         return "/" + heap_id + "-registry";
+    }
+
+    // Interleaved allocations: the table of allocations and object k of
+    // allocation <slot> (naming follows the grammar of
+    // heap_shm_is_valid_name()).
+    static std::string shm_ivtable_name(const std::string& heap_id) {
+        return "/" + heap_id + "-ivtable";
+    }
+
+    static std::string shm_iv_name(const std::string& heap_id, uint32_t slot, uint32_t k) {
+        return "/" + heap_id + "-iv" + std::to_string(slot) + "-" + std::to_string(k);
+    }
+
+    // The object as block files for piecewise mapping (interleave.hpp): one
+    // fd for the whole object on POSIX, whose "block" is therefore the
+    // whole file.
+    struct ShmBlocks {
+        std::vector<int> fds;
+        uint64_t block_size;
+    };
+
+    static Result<ShmBlocks> shm_attach_blocks(const std::string& name, bool /*cc*/ = false) {
+        auto res = shm_attach(name);
+        if (is_err(res)) return unwrap_err(res);
+        int fd = unwrap(res);
+        struct stat st;
+        if (::fstat(fd, &st) != 0) {
+            LOG_WARN("shm_attach_blocks: fstat failed for " << name << ": " << strerror(errno));
+            ::close(fd);
+            return Error(ErrorKind::ShmOpen, std::error_code(errno, std::system_category()));
+        }
+        return ShmBlocks{{fd}, static_cast<uint64_t>(st.st_size)};
     }
 
     static Result<ShmHandle> shm_create(const std::string& name, size_t size, bool /*cc*/ = false) {

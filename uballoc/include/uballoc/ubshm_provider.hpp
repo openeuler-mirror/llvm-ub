@@ -245,6 +245,16 @@ struct UBShmProvider {
         return "ub-" + heap_id + "-registry";
     }
 
+    // Interleaved allocations (interleave.hpp): the table of allocations
+    // and object k of allocation <slot>.
+    static std::string shm_ivtable_name(const std::string& heap_id) {
+        return "ub-" + heap_id + "-ivtable";
+    }
+
+    static std::string shm_iv_name(const std::string& heap_id, uint32_t slot, uint32_t k) {
+        return "ub-" + heap_id + "-iv" + std::to_string(slot) + "-" + std::to_string(k);
+    }
+
     static Result<ShmHandle> shm_create(const std::string&name, size_t size, bool cc = false) {
         uint8_t usr_info[UBS_MEM_MAX_USR_INFO_LEN] = {0};
 
@@ -450,7 +460,23 @@ struct UBShmProvider {
         return shm_attach_inner(name, !cc && provider_slot_id != 0, cc);
     }
 
-    static Result<ShmHandle> shm_attach_inner(const std::string& name, bool nc, bool cc = false) {
+    // An object as block files for piecewise mapping (interleave.hpp). A
+    // UBSE object of more than one chip block has one device file per
+    // block; a mapping must lie inside one block.
+    struct ShmBlocks {
+        std::vector<int> fds;
+        uint64_t block_size;
+    };
+
+    struct AttachedShm {
+        ubs_mem_shm_desc_t* desc;
+        bool nc;
+    };
+
+    // Common part of shm_attach_inner and shm_attach_blocks: borrows the
+    // object for this node and decides whether its device files need
+    // O_SYNC. The caller frees the descriptor.
+    static Result<AttachedShm> shm_attach_desc(const std::string& name, bool nc, bool cc) {
         ubs_mem_shm_desc_t *shm_descs = nullptr;
 
         int ret = ubs_mem_shm_attach(name.c_str(), nullptr, 0666, &shm_descs);
@@ -532,12 +558,16 @@ struct UBShmProvider {
         }
 
         LOG_INFO("ubs_mem_shm_attach success, name=" << name.c_str());
+        return AttachedShm{shm_descs, nc};
+    }
 
-        uint64_t mem_id = shm_descs->import_desc[0].memids[0];
-        ::free(shm_descs);  // SDK docs: caller must free shm_descs
+    // Opens the device file of one block of an attached object.
+    static Result<int> shm_open_block(const ubs_mem_shm_desc_t& d, uint32_t block, bool nc,
+                                      bool cc, const std::string& name) {
+        uint64_t mem_id = d.import_desc[0].memids[block];
 
         char device_path[50];
-        ret = snprintf(device_path, sizeof(device_path),
+        int ret = snprintf(device_path, sizeof(device_path),
                        "%s%lu", std::string(device_path_prefix).c_str(), mem_id);
         if (ret == -1) {
             LOG_WARN("Failed to format device path (truncated or error)");
@@ -566,8 +596,47 @@ struct UBShmProvider {
                      << " errno=" << errno << " (" << strerror(errno) << ")");
             return Error(ErrorKind::ShmOpen, std::error_code(errno, std::system_category()));
         }
+        return fd;
+    }
 
-        ShmHandle handle{fd, {}};
+    static void shm_close_blocks(ShmBlocks& blocks) {
+        for (int fd : blocks.fds) ::close(fd);
+        blocks.fds.clear();
+    }
+
+    // Attaches the object and opens the device file of every block. The
+    // caller closes the fds (mappings made from them stay valid).
+    static Result<ShmBlocks> shm_attach_blocks(const std::string& name, bool cc = false) {
+        auto res = shm_attach_desc(name, !cc, cc);
+        if (is_err(res)) return unwrap_err(res);
+        AttachedShm a = unwrap(res);
+
+        ShmBlocks blocks;
+        blocks.block_size = a.desc->unit_size;
+        const uint32_t count = a.desc->import_desc[0].memid_cnt;
+        for (uint32_t b = 0; b < count; ++b) {
+            auto fd_res = shm_open_block(*a.desc, b, a.nc, cc, name);
+            if (is_err(fd_res)) {
+                shm_close_blocks(blocks);
+                ::free(a.desc);
+                return unwrap_err(fd_res);
+            }
+            blocks.fds.push_back(unwrap(fd_res));
+        }
+        ::free(a.desc);
+        return blocks;
+    }
+
+    static Result<ShmHandle> shm_attach_inner(const std::string& name, bool nc, bool cc = false) {
+        auto res = shm_attach_desc(name, nc, cc);
+        if (is_err(res)) return unwrap_err(res);
+        AttachedShm a = unwrap(res);
+
+        auto fd_res = shm_open_block(*a.desc, 0, a.nc, cc, name);
+        ::free(a.desc);  // SDK docs: caller must free shm_descs
+        if (is_err(fd_res)) return unwrap_err(fd_res);
+
+        ShmHandle handle{unwrap(fd_res), {}};
         snprintf(handle.name, sizeof(handle.name), "%.*s", static_cast<int>(name.size()), name.c_str());
         return handle;
     }
