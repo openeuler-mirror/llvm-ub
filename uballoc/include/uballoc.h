@@ -103,8 +103,11 @@ uint32_t uballoc_node_index_of(const void *pointer);
  * an allocation at the same addresses.
  *
  * The range is a multiple of node_count x piece_size and at least `size`
- * bytes. `piece_size` 0 selects 4 MiB. Each node provides range_size /
- * node_count bytes of memory.
+ * bytes. `piece_size` 0 selects 4 MiB; any other value must divide 128 MiB,
+ * that is a power of two from one page to 128 MiB. Every process that uses
+ * the range needs one mapping per piece: 80 GB with 2 MiB pieces are 40,960
+ * mappings, with 1 MiB pieces 81,920, more than the default limit of a
+ * process. Each node provides range_size / node_count bytes of memory.
  *
  * When `type_id` is not 0, the range is published under it; other processes
  * obtain it with uballoc_map_interleaved(). The pointer is published before

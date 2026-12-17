@@ -1652,7 +1652,8 @@ C API: `uballoc_malloc_interleaved(size, type_id, nodes, node_count, piece_size)
 ### Rules
 
 - `nodes` holds logical node indices as for `malloc_on`; `(uint32_t)-1` means the node of the calling process. Every listed node needs a live process when the call is made, otherwise `NULL` is returned.
-- The range is a multiple of `node_count × piece_size` and at least `size` bytes. `piece_size` 0 selects 4 MiB; other values must be multiples of the page size and at most 128 MiB.
+- The range is a multiple of `node_count × piece_size` and at least `size` bytes. `piece_size` 0 selects 4 MiB; other values must divide 128 MiB, that is powers of two from one page to 128 MiB.
+- Every process that uses a range needs one mapping per piece. 80 GB take 20,480 mappings with 4 MiB pieces and 40,960 with 2 MiB pieces; 1 MiB pieces would need 81,920, more than the 65,530 a process is allowed by default on these nodes.
 - Each node provides `range / node_count` bytes as one shared-memory object. The range is covered by mapping pieces of these objects (`interleave.hpp`).
 - With a type id other than 0 the range is published as by `malloc(size, type_id)`. Other processes call `map_interleaved(type_id)` and obtain the same address. As with `malloc(size, type_id)`, the range is published before the caller has initialized it.
 - `free_interleaved` unpublishes the range, removes its pieces from the calling process and deletes the objects. Call it after every other process has stopped using the range; objects still in use elsewhere are deleted when the heap is cleaned up.

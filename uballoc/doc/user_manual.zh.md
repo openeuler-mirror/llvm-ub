@@ -1647,7 +1647,8 @@ C API：`uballoc_malloc_interleaved(size, type_id, nodes, node_count, piece_size
 ### 规则
 
 - `nodes` 为逻辑节点索引，含义同 `malloc_on`；`(uint32_t)-1` 表示调用进程所在节点。调用时列表中的每个节点都必须有存活进程，否则返回 `NULL`。
-- 区间大小是 `node_count × piece_size` 的整数倍且不小于 `size`。`piece_size` 为 0 时取 4 MiB；其他取值须为页大小的整数倍且不超过 128 MiB。
+- 区间大小是 `node_count × piece_size` 的整数倍且不小于 `size`。`piece_size` 为 0 时取 4 MiB；其他取值须能整除 128 MiB，即从一页到 128 MiB 的 2 的幂。
+- 每个使用该区间的进程需要为每个分块建立一个映射。80 GB 在 4 MiB 分块时需要 20,480 个映射，2 MiB 分块时需要 40,960 个；1 MiB 分块需要 81,920 个，超过这些节点上进程默认允许的 65,530 个。
 - 每个节点以一个共享内存对象提供 `区间大小 / node_count` 字节；区间由这些对象的分块映射拼成（`interleave.hpp`）。
 - `type_id` 非 0 时，区间按 `malloc(size, type_id)` 的方式发布。其他进程调用 `map_interleaved(type_id)` 得到相同的地址。与 `malloc(size, type_id)` 一样，区间在调用方初始化之前即已发布。
 - `free_interleaved` 取消发布、从调用进程移除各分块并删除对象。应在其他进程都停止使用该区间之后调用；仍被其他进程使用的对象在清理 heap 时删除。

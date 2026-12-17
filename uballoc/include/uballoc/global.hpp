@@ -2762,18 +2762,21 @@ public:
     // Allocates `size` bytes in the interleaved region, backed alternately
     // by the listed nodes piece by piece (interleave.hpp). A node is a
     // logical node index as for malloc_on, or UINT32_MAX for this node.
-    // `piece_size` 0 selects INTERLEAVE_DEFAULT_PIECE. The range is a
-    // multiple of node_count x piece_size and at least `size`. Returns
-    // nullptr when the nodes cannot provide the memory.
+    // `piece_size` 0 selects INTERLEAVE_DEFAULT_PIECE; any other value must
+    // divide one 128 MB block (a power of two from one page to 128 MB). The
+    // range is a multiple of node_count x piece_size and at least `size`.
+    // Returns nullptr when the nodes cannot provide the memory.
     void* malloc_interleaved(size_t size, uint32_t type_id, const uint32_t* nodes,
                              size_t node_count, size_t piece_size = 0) {
         init();
         if (!initialized_ || !nodes || node_count == 0 || size == 0 || node_count > 64) return nullptr;
         if (piece_size == 0) piece_size = INTERLEAVE_DEFAULT_PIECE;
+        // A piece lies inside one 128 MB block of an object, so it must
+        // divide the block.
         if (piece_size < SIZE_PAGE || piece_size % SIZE_PAGE != 0 ||
-            piece_size > SEGMENT_VA_SIZE) {
-            LOG_WARN("malloc_interleaved: piece size must be a page multiple of at most "
-                     << SEGMENT_VA_SIZE << " bytes");
+            SEGMENT_VA_SIZE % piece_size != 0) {
+            LOG_WARN("malloc_interleaved: piece size must divide " << SEGMENT_VA_SIZE
+                     << " bytes and be a multiple of " << SIZE_PAGE);
             return nullptr;
         }
         std::lock_guard<std::mutex> guard(iv_mutex_);

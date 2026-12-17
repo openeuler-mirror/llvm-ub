@@ -33,7 +33,12 @@ constexpr uint32_t TID_ACK = 9102;
 constexpr uint64_t ACK_OK = 0x49564F4BULL;      // "IVOK"
 constexpr uint64_t ACK_BAD = 0x49564241ULL;      // "IVBA"
 constexpr size_t MB = 1ULL << 20;
-constexpr size_t PIECE = 4 * MB;
+// Piece size: 4 MB, or IV_2N_PIECE_MB when set (for other piece sizes).
+size_t piece_size_from_env() {
+    const char* env = std::getenv("IV_2N_PIECE_MB");
+    return (env ? std::strtoull(env, nullptr, 10) : 4) * MB;
+}
+const size_t PIECE = piece_size_from_env();
 
 // Range size: 16 MB, or IV_2N_SIZE_MB when set (for larger runs).
 size_t range_size() {
