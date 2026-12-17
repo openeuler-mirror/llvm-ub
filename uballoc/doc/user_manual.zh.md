@@ -145,6 +145,7 @@ cmake -B build -DUBALLOC_USE_UBSE=OFF && cmake --build build -j
 | `libuballoc.so` | uballoc动态库，链接UBShmProvider或PosixShmProvider（取决于`UBALLOC_USE_UBSE`） |
 | `ub_example` | 分布式双节点示例（publish/lookup、remote free） |
 | `published_example` | 演示`malloc(size, type_id)` + 阻塞lookup |
+| `interleave_example` | 演示`malloc_interleaved` + `map_interleaved`：由两个节点逐块交替背书的一段连续区间 |
 | `uffd_example` | 演示uffd默认开启与eager attach共存 |
 | `fault_handler_example` | 演示SIGSEGV fault handler作为uffd回退 |
 | `dynamic_discovery_example` | 演示`UBALLOC_HEAP_ID`驱动的动态成员发现 |
@@ -1660,7 +1661,7 @@ C API：`uballoc_malloc_interleaved(size, type_id, nodes, node_count, piece_size
 
 ### 测试
 
-`tests/unit/test_interleave.cpp` 在单节点运行。`tests/unit/test_interleave_2node.cpp` 由 `scripts/run_examples.sh` 在两个节点上运行（`interleave_two_node`）。
+`example/interleave_example.cpp` 用两个进程演示该接口：第二个进程在两个节点上分配一段区间，第一个进程映射它并与之交换数据。`tests/unit/test_interleave.cpp` 在单节点运行。`tests/unit/test_interleave_2node.cpp` 由 `scripts/run_examples.sh` 在两个节点上运行（`interleave_two_node`）。
 ---
 
 ## 缓存一致性

@@ -427,6 +427,7 @@ run_two_proc_example "uffd_example"                "uffdex"  "$BUILD_DIR/uffd_ex
 run_two_proc_example "reclaim_example (sync)"      "reclaim" "$BUILD_DIR/reclaim_example" sync
 run_two_proc_example "reclaim_example (async)"     "reclaim" "$BUILD_DIR/reclaim_example" async
 run_two_proc_example "cross_node_2gb_example"      "cross2g" "$BUILD_DIR/cross_node_2gb_example"
+run_two_proc_example "interleave_example"          "ivex"    "$BUILD_DIR/interleave_example"
 
 # ─── AR-29 multi-node multi-proc co-location tests ───
 # These tests fork multiple processes per node (8+8=16 for two-node,

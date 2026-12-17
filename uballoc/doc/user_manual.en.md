@@ -145,6 +145,7 @@ After a successful build, the following artifacts are generated under `build/`:
 | `libuballoc.so` | uballoc shared library, linked against UBShmProvider or PosixShmProvider (depending on `UBALLOC_USE_UBSE`) |
 | `ub_example` | Distributed two-node example (publish/lookup, remote free) |
 | `published_example` | Demonstrates `malloc(size, type_id)` + blocking lookup |
+| `interleave_example` | Demonstrates `malloc_interleaved` + `map_interleaved`: one range backed by two nodes piece by piece |
 | `uffd_example` | Demonstrates uffd-on-by-default coexisting with eager attach |
 | `fault_handler_example` | Demonstrates SIGSEGV fault handler as uffd fallback |
 | `dynamic_discovery_example` | Demonstrates `UBALLOC_HEAP_ID`-driven dynamic membership discovery |
@@ -1665,7 +1666,7 @@ C API: `uballoc_malloc_interleaved(size, type_id, nodes, node_count, piece_size)
 
 ### Tests
 
-`tests/unit/test_interleave.cpp` runs on one node. `tests/unit/test_interleave_2node.cpp` runs on two nodes as part of `scripts/run_examples.sh` (`interleave_two_node`).
+`example/interleave_example.cpp` shows the interface with two processes: the second one allocates a range over both nodes and the first one maps it and exchanges data with it. `tests/unit/test_interleave.cpp` runs on one node. `tests/unit/test_interleave_2node.cpp` runs on two nodes as part of `scripts/run_examples.sh` (`interleave_two_node`).
 ---
 
 ## Cache Coherence
