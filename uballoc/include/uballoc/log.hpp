@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <charconv>
 #include <cstdio>
 #include <sstream>
 #include <atomic>
@@ -52,13 +53,13 @@ inline LogLevel parse_env_level() {
     if (s == "trace")  return LogLevel::Trace;
     if (s == "ubse")   return LogLevel::Ubse;
 
-    // Numeric form (e.g., "3" for Info)
-    if (s.find_first_not_of("0123456789") == std::string::npos) {
-        int v = std::atoi(s.c_str());
-        if (v >= static_cast<int>(LogLevel::Off) &&
-            v <= static_cast<int>(LogLevel::Ubse)) {
-            return static_cast<LogLevel>(v);
-        }
+    // Accept only complete, unsigned decimal levels (e.g., "3" for Info).
+    unsigned int value = 0;
+    const char* end = s.data() + s.size();
+    const auto result = std::from_chars(s.data(), end, value);
+    if (result.ec == std::errc{} && result.ptr == end &&
+        value <= static_cast<unsigned int>(LogLevel::Ubse)) {
+        return static_cast<LogLevel>(value);
     }
 
     return LogLevel::Error;  // unknown value -> default

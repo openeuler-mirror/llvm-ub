@@ -11,6 +11,7 @@ set(UBALLOC_UNIT_TEST_TARGETS
     test_reclaim
     test_heartbeat
     test_checksum
+    test_log_level
     test_recover_state
     test_size_routing
     test_introspection
